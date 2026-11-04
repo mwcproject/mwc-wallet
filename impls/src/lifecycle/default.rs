@@ -461,52 +461,16 @@ where
 				data_dir_name, e
 			))
 		})?;
-		let orig_mnemonic = orig_wallet_seed
+		// Refuse to rewrite a seed that has no valid mnemonic.
+		orig_wallet_seed
 			.to_mnemonic()
 			.map_err(|e| Error::Lifecycle(format!("Error recovering mnemonic, {}", e)))?;
 
-		// Back up existing seed, and keep track of filename as we're deleting it
-		// once the password change is confirmed
-		let backup_name = WalletSeed::backup_seed(data_dir_name).map_err(|e| {
-			Error::Lifecycle(format!("Error temporarily backing up existing seed, {}", e))
-		})?;
-
-		// Delete seed file
-		WalletSeed::delete_seed_file(data_dir_name).map_err(|e| {
-			Error::Lifecycle(format!(
-				"Unable to delete seed file {} for password change, {}",
-				data_dir_name, e
-			))
-		})?;
-
-		// Init a new file
-		let _ = WalletSeed::init_file(
-			data_dir_name,
-			0,
-			Some(ZeroingString::from(orig_mnemonic)),
-			new.clone(),
-			false,
-			false,
-		);
-		info!("Wallet seed file created");
-
-		let new_wallet_seed = WalletSeed::from_file(&data_dir_name, new).map_err(|e| {
-			Error::Lifecycle(format!(
-				"Error opening wallet seed file {}, {}",
-				data_dir_name, e
-			))
-		})?;
-
-		if orig_wallet_seed != new_wallet_seed {
-			let msg =
-				"New and Old wallet seeds are not equal on password change, not removing backups."
-					.to_string();
-			return Err(Error::Lifecycle(msg));
-		}
-		// Removing
-		info!("Password change confirmed, removing old seed file.");
-		fs::remove_file(backup_name)
-			.map_err(|e| Error::IO(format!("Failed to remove old seed file, {}", e)))?;
+		// The new seed file is written beside the old one and renamed over
+		// it, so a failure leaves the old file in place.
+		WalletSeed::rewrite_file(data_dir_name, &orig_wallet_seed, new)
+			.map_err(|e| Error::Lifecycle(format!("Error writing new wallet seed file, {}", e)))?;
+		info!("Password change confirmed");
 
 		Ok(())
 	}
