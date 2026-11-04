@@ -27,6 +27,34 @@ use serde_json;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+/// Largest response body accepted from a node or a payment recipient.
+/// The largest legitimate replies, output batches during a scan, are a few
+/// MiB.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads a response body as UTF-8, failing once it exceeds `limit` bytes
+/// rather than buffering whatever the server sends.
+async fn read_body(mut resp: reqwest::Response, limit: usize) -> Result<String, Error> {
+	let too_large = || Error::ResponseError(format!("Response larger than {} bytes", limit));
+	if let Some(len) = resp.content_length() {
+		if len > limit as u64 {
+			return Err(too_large());
+		}
+	}
+	let mut body = Vec::new();
+	while let Some(chunk) = resp
+		.chunk()
+		.await
+		.map_err(|e| Error::ResponseError(format!("Cannot get response: {}", e)))?
+	{
+		if body.len() + chunk.len() > limit {
+			return Err(too_large());
+		}
+		body.extend_from_slice(&chunk);
+	}
+	String::from_utf8(body).map_err(|_| Error::ResponseError("Response is not UTF-8".into()))
+}
+
 #[derive(Clone, Eq, thiserror::Error, PartialEq, Debug)]
 pub enum Error {
 	#[error("Internal error: {0}")]
@@ -326,11 +354,7 @@ impl Client {
 				resp.status()
 			)));
 		}
-		let text = resp
-			.text()
-			.await
-			.map_err(|e| Error::ResponseError(format!("Cannot get response: {}", e)))?;
-		Ok(text)
+		read_body(resp, MAX_RESPONSE_BYTES).await
 	}
 
 	pub fn send_request(&self, req: RequestBuilder) -> Result<String, Error> {
@@ -338,5 +362,87 @@ impl Client {
 		// context. In the latter case we are not allowed to do a blocking call to
 		// our global runtime, which unfortunately means we have to spawn a new thread
 		mwc_util::run_global_async_block(self.send_request_async(req))
+	}
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+	use super::*;
+	use std::io::{BufRead, BufReader, Write};
+	use std::net::TcpListener;
+
+	/// Serves one response made of `head` followed by `body_len` spaces.
+	fn serve_once(head: String, body_len: usize) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream.try_clone().unwrap());
+			let mut line = String::new();
+			while reader.read_line(&mut line).unwrap_or(0) > 0 {
+				if line == "\r\n" {
+					break;
+				}
+				line.clear();
+			}
+			let _ = stream.write_all(head.as_bytes());
+			let block = vec![b' '; 4096];
+			let mut left = body_len;
+			while left > 0 {
+				let n = left.min(block.len());
+				if stream.write_all(&block[..n]).is_err() {
+					return;
+				}
+				left -= n;
+			}
+		});
+		url
+	}
+
+	fn body_of(url: &str, limit: usize) -> Result<String, Error> {
+		let url = url.to_owned();
+		mwc_util::run_global_async_block(async move {
+			let resp = reqwest::Client::builder()
+				.no_proxy()
+				.build()
+				.unwrap()
+				.get(&url)
+				.send()
+				.await
+				.unwrap();
+			read_body(resp, limit).await
+		})
+	}
+
+	#[test]
+	fn response_size_limit() {
+		let limit = 64 * 1024;
+
+		// Declared length over the limit.
+		let url = serve_once(
+			format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				limit + 1
+			),
+			limit + 1,
+		);
+		assert!(body_of(&url, limit).is_err());
+
+		// No declared length; the body runs past the limit.
+		let url = serve_once(
+			"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+			limit * 4,
+		);
+		assert!(body_of(&url, limit).is_err());
+
+		// Exactly the limit is accepted.
+		let url = serve_once(
+			format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				limit
+			),
+			limit,
+		);
+		assert_eq!(body_of(&url, limit).unwrap().len(), limit);
 	}
 }
