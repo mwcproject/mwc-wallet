@@ -33,7 +33,7 @@ use crate::core::ser;
 use crate::libwallet::swap::ethereum::EthereumWallet;
 use crate::libwallet::{
 	AcctPathMapping, Context, Error, NodeClient, OutputData, ScannedBlockInfo, TxLogEntry, TxProof,
-	WalletBackend, WalletOutputBatch,
+	WalletBackend, WalletOutputBatch, CONTEXT_STORAGE_VERSION,
 };
 use crate::util::secp::constants::SECRET_KEY_SIZE;
 use crate::util::secp::key::SecretKey;
@@ -73,8 +73,61 @@ pub fn wallet_db_exists(data_file_dir: &str) -> bool {
 	db_path.exists()
 }
 
+/// XOR masks for the secret fields of a stored private transaction context.
+struct PrivateCtxMasks {
+	blind: [u8; SECRET_KEY_SIZE],
+	nonce: [u8; SECRET_KEY_SIZE],
+	initial_blind: [u8; SECRET_KEY_SIZE],
+	initial_nonce: [u8; SECRET_KEY_SIZE],
+}
+
+impl PrivateCtxMasks {
+	/// Masks or unmasks (XOR is its own inverse) the secret fields of `ctx`
+	/// that are masked in records of the given storage version.
+	fn apply(&self, ctx: &mut Context, storage_version: u8) {
+		for i in 0..SECRET_KEY_SIZE {
+			ctx.sec_key.0[i] ^= self.blind[i];
+			ctx.sec_nonce.0[i] ^= self.nonce[i];
+		}
+		if storage_version >= 1 {
+			for i in 0..SECRET_KEY_SIZE {
+				ctx.initial_sec_key.0[i] ^= self.initial_blind[i];
+				ctx.initial_sec_nonce.0[i] ^= self.initial_nonce[i];
+			}
+		}
+	}
+}
+
+/// h(root_key|slate_id|label), truncated to a secret key's length.
+fn private_ctx_mask(root_key: &SecretKey, slate_id: &[u8], label: &[u8]) -> [u8; SECRET_KEY_SIZE] {
+	let mut hasher = Blake2b::new(SECRET_KEY_SIZE);
+	hasher.update(&root_key.0[..]);
+	hasher.update(&slate_id[..]);
+	hasher.update(label);
+	let hash = hasher.finalize();
+	let mut ret = [0; SECRET_KEY_SIZE];
+	ret.copy_from_slice(&hash.as_bytes()[0..SECRET_KEY_SIZE]);
+	ret
+}
+
+fn private_ctx_masks<K>(keychain: &K, slate_id: &[u8]) -> Result<PrivateCtxMasks, Error>
+where
+	K: Keychain,
+{
+	let root_key = keychain.derive_key(0, &K::root_key_id()?, SwitchCommitmentType::Regular)?;
+	// "blind" and "nonce" are the labels used since the first version of this
+	// format and must not change, or existing records stop decoding.
+	Ok(PrivateCtxMasks {
+		blind: private_ctx_mask(&root_key, slate_id, b"blind"),
+		nonce: private_ctx_mask(&root_key, slate_id, b"nonce"),
+		initial_blind: private_ctx_mask(&root_key, slate_id, b"initial_blind"),
+		initial_nonce: private_ctx_mask(&root_key, slate_id, b"initial_nonce"),
+	})
+}
+
 /// Helper to derive XOR keys for storing private transaction keys in the DB
 /// (blind_xor_key, nonce_xor_key)
+#[cfg(feature = "libp2p")]
 fn private_ctx_xor_keys<K>(
 	keychain: &K,
 	slate_id: &[u8],
@@ -82,28 +135,8 @@ fn private_ctx_xor_keys<K>(
 where
 	K: Keychain,
 {
-	let root_key = keychain.derive_key(0, &K::root_key_id()?, SwitchCommitmentType::Regular)?;
-
-	// derive XOR values for storing secret values in DB
-	// h(root_key|slate_id|"blind")
-	let mut hasher = Blake2b::new(SECRET_KEY_SIZE);
-	hasher.update(&root_key.0[..]);
-	hasher.update(&slate_id[..]);
-	hasher.update(&b"blind"[..]);
-	let blind_xor_key = hasher.finalize();
-	let mut ret_blind = [0; SECRET_KEY_SIZE];
-	ret_blind.copy_from_slice(&blind_xor_key.as_bytes()[0..SECRET_KEY_SIZE]);
-
-	// h(root_key|slate_id|"nonce")
-	let mut hasher = Blake2b::new(SECRET_KEY_SIZE);
-	hasher.update(&root_key.0[..]);
-	hasher.update(&slate_id[..]);
-	hasher.update(&b"nonce"[..]);
-	let nonce_xor_key = hasher.finalize();
-	let mut ret_nonce = [0; SECRET_KEY_SIZE];
-	ret_nonce.copy_from_slice(&nonce_xor_key.as_bytes()[0..SECRET_KEY_SIZE]);
-
-	Ok((ret_blind, ret_nonce))
+	let m = private_ctx_masks(keychain, slate_id)?;
+	Ok((m.blind, m.nonce))
 }
 
 pub struct LMDBBackend<'ck, C, K>
@@ -420,17 +453,15 @@ where
 			&mut slate_id.to_vec(),
 			participant_id as u64,
 		)?;
-		let (blind_xor_key, nonce_xor_key) =
-			private_ctx_xor_keys(&self.keychain(keychain_mask)?, slate_id)?;
+		let masks = private_ctx_masks(&self.keychain(keychain_mask)?, slate_id)?;
 
 		let mut ctx: Context = option_to_not_found(self.db.get_ser(&ctx_key, None), || {
 			format!("Slate id: {:x?}", slate_id.to_vec())
 		})?;
 
-		for i in 0..SECRET_KEY_SIZE {
-			ctx.sec_key.0[i] ^= blind_xor_key[i];
-			ctx.sec_nonce.0[i] ^= nonce_xor_key[i];
-		}
+		let stored_version = ctx.storage_version;
+		masks.apply(&mut ctx, stored_version);
+		ctx.storage_version = CONTEXT_STORAGE_VERSION;
 
 		Ok(ctx)
 	}
@@ -1146,13 +1177,11 @@ where
 			&mut slate_id.to_vec(),
 			participant_id as u64,
 		)?;
-		let (blind_xor_key, nonce_xor_key) = private_ctx_xor_keys(self.keychain()?, slate_id)?;
+		let masks = private_ctx_masks(self.keychain()?, slate_id)?;
 
 		let mut s_ctx = ctx.clone();
-		for i in 0..SECRET_KEY_SIZE {
-			s_ctx.sec_key.0[i] ^= blind_xor_key[i];
-			s_ctx.sec_nonce.0[i] ^= nonce_xor_key[i];
-		}
+		s_ctx.storage_version = CONTEXT_STORAGE_VERSION;
+		masks.apply(&mut s_ctx, CONTEXT_STORAGE_VERSION);
 
 		self.db
 			.borrow()
@@ -1160,6 +1189,23 @@ where
 			.ok_or(Error::Backend("db is not initialized".into()))?
 			.put_ser(&ctx_key, &s_ctx)?;
 		Ok(())
+	}
+
+	fn upgrade_private_contexts(&mut self) -> Result<usize, Error> {
+		let legacy: Vec<(Vec<u8>, Context)> = self
+			.private_context_iter()?
+			.filter(|(_, ctx)| ctx.storage_version < CONTEXT_STORAGE_VERSION)
+			.collect();
+		let mut count = 0;
+		for (slate_id, mut ctx) in legacy {
+			let masks = private_ctx_masks(self.keychain()?, &slate_id)?;
+			let stored_version = ctx.storage_version;
+			masks.apply(&mut ctx, stored_version);
+			// save_private_context writes the current layout.
+			self.save_private_context(&slate_id, ctx.participant_id, &ctx)?;
+			count += 1;
+		}
+		Ok(count)
 	}
 
 	fn delete_private_context(
@@ -1253,5 +1299,177 @@ where
 		}
 
 		Ok(ctx)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::global;
+	use crate::node_clients::HTTPNodeClient;
+	use uuid::Uuid;
+
+	struct TempDir(std::path::PathBuf);
+
+	impl TempDir {
+		fn new(name: &str) -> TempDir {
+			let mut p = std::env::temp_dir();
+			p.push(format!(
+				"{}-{}-{}",
+				name,
+				std::process::id(),
+				Uuid::new_v4()
+			));
+			fs::create_dir_all(&p).unwrap();
+			TempDir(p)
+		}
+	}
+
+	impl Drop for TempDir {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	type Backend = LMDBBackend<'static, HTTPNodeClient, ExtKeychain>;
+
+	fn open_wallet(dir: &TempDir) -> Backend {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		// Nothing in these tests contacts the node.
+		let client = HTTPNodeClient::new(0, vec!["http://127.0.0.1:1".to_owned()], None).unwrap();
+		let mut w = LMDBBackend::new(0, dir.0.to_str().unwrap(), client).unwrap();
+		let k = ExtKeychain::from_random_seed(true).unwrap();
+		w.set_keychain(Box::new(k), false, false).unwrap();
+		w
+	}
+
+	/// A context whose four secret fields all differ.
+	fn test_context(w: &Backend) -> Context {
+		let k = w.keychain(None).unwrap();
+		let secp = k.secp();
+		let mut ctx = Context::new(
+			secp,
+			&ExtKeychain::root_key_id().unwrap(),
+			false,
+			true,
+			0,
+			0,
+			0,
+			None,
+			0,
+			0,
+			None,
+			true,
+		)
+		.unwrap();
+		ctx.initial_sec_key = SecretKey::new(secp, &mut thread_rng());
+		ctx.initial_sec_nonce = SecretKey::new(secp, &mut thread_rng());
+		ctx
+	}
+
+	fn ctx_key(slate_id: &Uuid) -> Vec<u8> {
+		to_key_u64(
+			PRIVATE_TX_CONTEXT_PREFIX,
+			&mut slate_id.as_bytes().to_vec(),
+			0,
+		)
+		.unwrap()
+	}
+
+	fn stored(w: &Backend, slate_id: &Uuid) -> Context {
+		w.db.get_ser(&ctx_key(slate_id), None).unwrap().unwrap()
+	}
+
+	fn assert_secrets_eq(a: &Context, b: &Context) {
+		assert_eq!(a.sec_key, b.sec_key);
+		assert_eq!(a.sec_nonce, b.sec_nonce);
+		assert_eq!(a.initial_sec_key, b.initial_sec_key);
+		assert_eq!(a.initial_sec_nonce, b.initial_sec_nonce);
+	}
+
+	fn assert_no_secret_stored_in_clear(stored: &Context, ctx: &Context) {
+		for secret in &[
+			&ctx.sec_key,
+			&ctx.sec_nonce,
+			&ctx.initial_sec_key,
+			&ctx.initial_sec_nonce,
+		] {
+			for field in &[
+				&stored.sec_key,
+				&stored.sec_nonce,
+				&stored.initial_sec_key,
+				&stored.initial_sec_nonce,
+			] {
+				assert_ne!(*secret, *field);
+			}
+		}
+	}
+
+	#[test]
+	fn stored_context_has_no_secret_in_clear() {
+		let dir = TempDir::new("mwc-ctx-storage");
+		let mut w = open_wallet(&dir);
+		let ctx = test_context(&w);
+		let slate_id = Uuid::new_v4();
+		{
+			let mut batch = w.batch(None).unwrap();
+			batch
+				.save_private_context(slate_id.as_bytes(), 0, &ctx)
+				.unwrap();
+			batch.commit().unwrap();
+		}
+
+		let raw = stored(&w, &slate_id);
+		assert_eq!(raw.storage_version, CONTEXT_STORAGE_VERSION);
+		assert_no_secret_stored_in_clear(&raw, &ctx);
+
+		let loaded = w.get_private_context(None, slate_id.as_bytes(), 0).unwrap();
+		assert_secrets_eq(&loaded, &ctx);
+	}
+
+	#[test]
+	fn version_0_context_loads_and_upgrades() {
+		let dir = TempDir::new("mwc-ctx-upgrade");
+		let mut w = open_wallet(&dir);
+		let ctx = test_context(&w);
+		let slate_id = Uuid::new_v4();
+
+		// Write the record the way versions before the storage_version field
+		// did: only sec_key and sec_nonce masked, and no version field.
+		let masks = private_ctx_masks(&w.keychain(None).unwrap(), slate_id.as_bytes()).unwrap();
+		let mut legacy = ctx.clone();
+		masks.apply(&mut legacy, 0);
+		let mut json = serde_json::to_value(&legacy).unwrap();
+		json.as_object_mut().unwrap().remove("storage_version");
+		let legacy: Context = serde_json::from_value(json).unwrap();
+		assert_eq!(legacy.storage_version, 0);
+		{
+			let b = w.db.batch_write().unwrap();
+			b.put_ser(&ctx_key(&slate_id), &legacy).unwrap();
+			b.commit().unwrap();
+		}
+
+		let loaded = w.get_private_context(None, slate_id.as_bytes(), 0).unwrap();
+		assert_secrets_eq(&loaded, &ctx);
+
+		let upgraded = {
+			let mut batch = w.batch(None).unwrap();
+			let n = batch.upgrade_private_contexts().unwrap();
+			batch.commit().unwrap();
+			n
+		};
+		assert_eq!(upgraded, 1);
+
+		let raw = stored(&w, &slate_id);
+		assert_eq!(raw.storage_version, CONTEXT_STORAGE_VERSION);
+		assert_no_secret_stored_in_clear(&raw, &ctx);
+		let loaded = w.get_private_context(None, slate_id.as_bytes(), 0).unwrap();
+		assert_secrets_eq(&loaded, &ctx);
+
+		let again = {
+			let mut batch = w.batch(None).unwrap();
+			batch.upgrade_private_contexts().unwrap()
+		};
+		assert_eq!(again, 0);
 	}
 }

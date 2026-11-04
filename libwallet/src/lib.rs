@@ -103,6 +103,7 @@ pub use types::{
 	AcctPathMapping, BlockIdentifier, CbData, Context, HeaderInfo, NodeClient, NodeVersionInfo,
 	OutputData, OutputStatus, ScannedBlockInfo, TxLogEntry, TxLogEntryType, ViewWallet,
 	WalletBackend, WalletInfo, WalletInst, WalletLCProvider, WalletOutputBatch,
+	CONTEXT_STORAGE_VERSION,
 };
 
 #[cfg(feature = "grin_proof")]
