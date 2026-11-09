@@ -24,6 +24,7 @@ use ring::aead;
 use ring::pbkdf2;
 use serde_json;
 use util::ZeroingString;
+use zeroize::Zeroize;
 
 use crate::keychain::{mnemonic, Keychain};
 use crate::util::{self, ToHex};
@@ -120,8 +121,21 @@ fn write_seed_file(data_file_dir: &str, enc_seed: &EncryptedWalletSeed) -> Resul
 	Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WalletSeed(Vec<u8>);
+
+impl Drop for WalletSeed {
+	fn drop(&mut self) {
+		self.0.zeroize();
+	}
+}
+
+impl std::fmt::Debug for WalletSeed {
+	// Never prints the seed bytes.
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "WalletSeed({} bytes)", self.0.len())
+	}
+}
 
 pub fn show_recovery_phrase(phrase: ZeroingString) {
 	println!("Your recovery phrase is:");
@@ -535,7 +549,9 @@ impl EncryptedWalletSeed {
 			encrypted_seed.pop();
 		}
 
-		Ok(WalletSeed::from_bytes(&encrypted_seed))
+		let seed = WalletSeed::from_bytes(&encrypted_seed);
+		encrypted_seed.zeroize();
+		Ok(seed)
 	}
 }
 

@@ -17,6 +17,7 @@ rand = "0.6"
 serde = "1"
 serde_derive = "1"
 serde_json = "1"
+zeroize = "1"
 log = "0.4"
 ring = "0.16"
 tokio = { version = "1", features = ["full"] }
