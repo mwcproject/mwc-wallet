@@ -272,6 +272,13 @@ where
 				e
 			))
 		})?;
+		// Re-encrypt a seed file written with older key derivation settings.
+		// The old file stays in place if this fails.
+		match WalletSeed::upgrade_file(&data_dir_name, password.clone()) {
+			Ok(true) => info!("Upgraded wallet seed file encryption"),
+			Ok(false) => {}
+			Err(e) => warn!("Could not upgrade wallet seed file encryption: {}", e),
+		}
 
 		#[cfg(feature = "swaps")]
 		if let Ok(mnmenoic) = wallet_seed.to_mnemonic() {

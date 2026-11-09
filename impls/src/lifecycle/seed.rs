@@ -36,6 +36,30 @@ pub const SEED_FILE: &str = "wallet.seed";
 /// [`SEED_FILE`].
 const SEED_TMP_FILE: &str = "wallet.seed.tmp";
 
+/// PBKDF2-HMAC-SHA512 iterations for newly written seed files.
+pub const SEED_KDF_ITERATIONS: u32 = 210_000;
+
+/// Iterations used by seed files that do not record a count.
+const LEGACY_SEED_KDF_ITERATIONS: u32 = 100;
+
+/// Upper bound on a recorded count, so a damaged or hostile file cannot make
+/// opening the wallet take arbitrarily long.
+const MAX_SEED_KDF_ITERATIONS: u32 = 10_000_000;
+
+/// Salt length for newly written seed files.
+const SEED_SALT_BYTES: usize = 16;
+
+fn read_encrypted_seed(seed_file_path: &str) -> Result<EncryptedWalletSeed, Error> {
+	let buffer = fs::read_to_string(seed_file_path)
+		.map_err(|e| Error::IO(format!("Unable to read file {}, {}", seed_file_path, e)))?;
+	serde_json::from_str(&buffer).map_err(|e| {
+		Error::Format(format!(
+			"Json to EncryptedWalletSeed conversion error, {}",
+			e
+		))
+	})
+}
+
 /// Creates `path` for writing, readable and writable only by its owner where
 /// the platform supports it.
 fn create_private_file(path: &Path) -> std::io::Result<File> {
@@ -324,6 +348,19 @@ impl WalletSeed {
 		Ok(())
 	}
 
+	/// Rewrites the seed file with the current key derivation parameters if
+	/// it uses weaker ones. Returns whether it was rewritten.
+	pub fn upgrade_file(data_file_dir: &str, password: util::ZeroingString) -> Result<bool, Error> {
+		let seed_file_path = &format!("{}{}{}", data_file_dir, MAIN_SEPARATOR, SEED_FILE,);
+		let enc_seed = read_encrypted_seed(seed_file_path)?;
+		if enc_seed.kdf_iterations()? >= SEED_KDF_ITERATIONS {
+			return Ok(false);
+		}
+		let seed = enc_seed.decrypt(&password)?;
+		WalletSeed::rewrite_file(data_file_dir, &seed, password)?;
+		Ok(true)
+	}
+
 	pub fn from_file(
 		data_file_dir: &str,
 		password: util::ZeroingString,
@@ -376,6 +413,21 @@ impl WalletSeed {
 	}
 }
 
+/// Derives the seed encryption key from a password.
+fn seed_key(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32], Error> {
+	let iterations = NonZeroU32::new(iterations)
+		.ok_or(Error::Format("Zero key derivation iterations".to_owned()))?;
+	let mut key = [0; 32];
+	pbkdf2::derive(
+		pbkdf2::PBKDF2_HMAC_SHA512,
+		iterations,
+		salt,
+		password,
+		&mut key,
+	);
+	Ok(key)
+}
+
 /// Encrypted wallet seed, for storing on disk and decrypting
 /// with provided password
 
@@ -387,6 +439,10 @@ pub struct EncryptedWalletSeed {
 	pub salt: String,
 	/// Nonce
 	pub nonce: String,
+	/// PBKDF2-HMAC-SHA512 iterations. Files written before this field
+	/// existed use 100.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub kdf_iterations: Option<u32>,
 }
 
 impl EncryptedWalletSeed {
@@ -395,17 +451,17 @@ impl EncryptedWalletSeed {
 		seed: &WalletSeed,
 		password: util::ZeroingString,
 	) -> Result<EncryptedWalletSeed, Error> {
-		let salt: [u8; 8] = thread_rng().gen();
+		EncryptedWalletSeed::from_seed_with(seed, password, SEED_KDF_ITERATIONS)
+	}
+
+	fn from_seed_with(
+		seed: &WalletSeed,
+		password: util::ZeroingString,
+		iterations: u32,
+	) -> Result<EncryptedWalletSeed, Error> {
+		let salt: [u8; SEED_SALT_BYTES] = thread_rng().gen();
 		let nonce: [u8; 12] = thread_rng().gen();
-		let password = password.as_bytes();
-		let mut key = [0; 32];
-		pbkdf2::derive(
-			ring::pbkdf2::PBKDF2_HMAC_SHA512,
-			NonZeroU32::new(100).unwrap(),
-			&salt,
-			password,
-			&mut key,
-		);
+		let key = seed_key(password.as_bytes(), &salt, iterations)?;
 		let content = seed.0.to_vec();
 		let mut enc_bytes = content;
 		/*let suffix_len = aead::CHACHA20_POLY1305.tag_len();
@@ -428,7 +484,20 @@ impl EncryptedWalletSeed {
 			encrypted_seed: enc_bytes.to_hex(),
 			salt: salt.to_hex(),
 			nonce: nonce.to_hex(),
+			kdf_iterations: Some(iterations),
 		})
+	}
+
+	/// The iteration count this seed was encrypted with.
+	pub fn kdf_iterations(&self) -> Result<u32, Error> {
+		match self.kdf_iterations {
+			None => Ok(LEGACY_SEED_KDF_ITERATIONS),
+			Some(n) if n >= 1 && n <= MAX_SEED_KDF_ITERATIONS => Ok(n),
+			Some(n) => Err(Error::Format(format!(
+				"Key derivation iterations {} out of range",
+				n
+			))),
+		}
 	}
 
 	/// Decrypt seed
@@ -440,15 +509,7 @@ impl EncryptedWalletSeed {
 		let nonce = util::from_hex(&self.nonce)
 			.map_err(|e| Error::Encryption(format!("Failed to convert nonce HEX, {}", e)))?;
 
-		let password = password.as_bytes();
-		let mut key = [0; 32];
-		pbkdf2::derive(
-			ring::pbkdf2::PBKDF2_HMAC_SHA512,
-			NonZeroU32::new(100).unwrap(),
-			&salt,
-			password,
-			&mut key,
-		);
+		let key = seed_key(password.as_bytes(), &salt, self.kdf_iterations()?)?;
 
 		if nonce.len() != 12 {
 			return Err(Error::Encryption(format!(
@@ -588,6 +649,76 @@ mod tests {
 		assert!(WalletSeed::from_file(dir.path(), old).is_err());
 		assert_eq!(WalletSeed::from_file(dir.path(), new).unwrap(), seed);
 		assert!(!dir.file(SEED_TMP_FILE).exists());
+	}
+
+	/// Writes a seed file the way versions before `kdf_iterations` did.
+	fn write_legacy_seed(dir: &TempDir, seed: &WalletSeed, password: &ZeroingString) {
+		let mut enc =
+			EncryptedWalletSeed::from_seed_with(seed, password.clone(), LEGACY_SEED_KDF_ITERATIONS)
+				.unwrap();
+		enc.kdf_iterations = None;
+		let json = serde_json::to_string_pretty(&enc).unwrap();
+		assert!(!json.contains("kdf_iterations"));
+		fs::write(dir.file(SEED_FILE), json).unwrap();
+	}
+
+	fn stored_iterations(dir: &TempDir) -> u32 {
+		read_encrypted_seed(dir.file(SEED_FILE).to_str().unwrap())
+			.unwrap()
+			.kdf_iterations()
+			.unwrap()
+	}
+
+	#[test]
+	fn new_seed_file_records_iterations() {
+		let dir = TempDir::new("mwc-seed-iterations");
+		let password = ZeroingString::from("passwoid");
+		let seed = new_seed_file(&dir, &password);
+		assert_eq!(stored_iterations(&dir), SEED_KDF_ITERATIONS);
+		assert_eq!(WalletSeed::from_file(dir.path(), password).unwrap(), seed);
+	}
+
+	#[test]
+	fn legacy_seed_file_opens_and_upgrades() {
+		let dir = TempDir::new("mwc-seed-legacy");
+		let password = ZeroingString::from("passwoid");
+		let seed = WalletSeed::init_new(32);
+		write_legacy_seed(&dir, &seed, &password);
+		assert_eq!(stored_iterations(&dir), LEGACY_SEED_KDF_ITERATIONS);
+		assert_eq!(
+			WalletSeed::from_file(dir.path(), password.clone()).unwrap(),
+			seed
+		);
+
+		assert!(WalletSeed::upgrade_file(dir.path(), password.clone()).unwrap());
+		assert_eq!(stored_iterations(&dir), SEED_KDF_ITERATIONS);
+		assert_eq!(
+			WalletSeed::from_file(dir.path(), password.clone()).unwrap(),
+			seed
+		);
+		assert!(!WalletSeed::upgrade_file(dir.path(), password).unwrap());
+	}
+
+	#[test]
+	fn upgrade_with_wrong_password_leaves_file() {
+		let dir = TempDir::new("mwc-seed-wrongpw");
+		let password = ZeroingString::from("passwoid");
+		let seed = WalletSeed::init_new(32);
+		write_legacy_seed(&dir, &seed, &password);
+		let before = fs::read(dir.file(SEED_FILE)).unwrap();
+		assert!(WalletSeed::upgrade_file(dir.path(), ZeroingString::from("nope")).is_err());
+		assert_eq!(fs::read(dir.file(SEED_FILE)).unwrap(), before);
+	}
+
+	#[test]
+	fn out_of_range_iterations_are_rejected() {
+		let seed = WalletSeed::init_new(32);
+		let password = ZeroingString::from("passwoid");
+		let mut enc = EncryptedWalletSeed::from_seed(&seed, password.clone()).unwrap();
+		enc.kdf_iterations = Some(0);
+		assert!(enc.decrypt(&password).is_err());
+		enc.kdf_iterations = Some(MAX_SEED_KDF_ITERATIONS + 1);
+		assert!(enc.decrypt(&password).is_err());
 	}
 
 	#[test]
