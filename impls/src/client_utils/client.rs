@@ -106,10 +106,14 @@ impl Client {
 			timeout = 180;
 		}
 
+		// A JSON-RPC endpoint has no reason to redirect. Following one would
+		// let a node or a payment recipient send the wallet's request (its
+		// output commitments, a slate) to any origin the device can reach.
 		let mut builder = ClientBuilder::new()
 			.connect_timeout(Duration::from_secs(connect_timeout))
 			.timeout(Duration::from_secs(timeout))
 			.use_rustls_tls()
+			.redirect(reqwest::redirect::Policy::none())
 			.default_headers(headers);
 
 		if let Some(s) = socks_proxy_addr {
@@ -348,6 +352,12 @@ impl Client {
 			.send()
 			.await
 			.map_err(|e| Error::RequestError(format!("Cannot make request: {}", e)))?;
+		if resp.status().is_redirection() {
+			return Err(Error::RequestError(format!(
+				"Redirect response not followed, HTTP code: {}",
+				resp.status()
+			)));
+		}
 		if resp.status().is_client_error() {
 			return Err(Error::RequestError(format!(
 				"Get error response, HTTP error code: {}",
@@ -444,5 +454,46 @@ mod body_limit_tests {
 			limit,
 		);
 		assert_eq!(body_of(&url, limit).unwrap().len(), limit);
+	}
+
+	/// A redirect is reported as an error and never followed: the target
+	/// must not see a request.
+	#[test]
+	fn redirects_are_not_followed() {
+		crate::core::global::set_local_chain_type(
+			crate::core::global::ChainTypes::AutomatedTesting,
+		);
+		let client = Client::new(0).unwrap();
+		let target = TcpListener::bind("127.0.0.1:0").unwrap();
+		let target_url = format!("http://{}", target.local_addr().unwrap());
+		let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let hits2 = hits.clone();
+		std::thread::spawn(move || {
+			while let Ok((mut stream, _)) = target.accept() {
+				hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+			}
+		});
+		for status in [
+			"301 Moved Permanently",
+			"302 Found",
+			"307 Temporary Redirect",
+			"308 Permanent Redirect",
+		] {
+			let url = serve_once(
+				format!(
+					"HTTP/1.1 {}\r\nLocation: {}/v2/foreign\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+					status, target_url
+				),
+				0,
+			);
+			let res: Result<serde_json::Value, Error> =
+				client.post(&url, &None, &serde_json::json!({"a": 1}));
+			match res {
+				Err(Error::RequestError(msg)) => assert!(msg.contains(status), "{}", msg),
+				other => panic!("{}: unexpected result {:?}", status, other.map(|_| ())),
+			}
+		}
+		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 	}
 }
