@@ -496,7 +496,16 @@ where
 			.join(TX_SAVE_DIR)
 			.join(filename);
 		let path_buf = Path::new(&path).to_path_buf();
-		let mut stored_tx = File::create(path_buf)?;
+		// Private to the owner on Unix: the file holds the wallet's inputs,
+		// outputs and kernel for this transaction.
+		let mut opts = fs::OpenOptions::new();
+		opts.write(true).create(true).truncate(true);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::OpenOptionsExt;
+			opts.mode(0o600);
+		}
+		let mut stored_tx = opts.open(path_buf)?;
 		let tx_hex = ser::ser_vec(tx, ser::ProtocolVersion(1))?.to_hex();
 		stored_tx.write_all(&tx_hex.as_bytes())?;
 		stored_tx.sync_all()?;
@@ -1471,5 +1480,18 @@ mod tests {
 			batch.upgrade_private_contexts().unwrap()
 		};
 		assert_eq!(again, 0);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn stored_tx_file_is_private() {
+		use std::os::unix::fs::PermissionsExt;
+		let dir = TempDir::new("mwc-stored-tx");
+		let w = open_wallet(&dir);
+		let uuid = Uuid::new_v4().to_string();
+		w.store_tx(&uuid, &Transaction::empty()).unwrap();
+		let file = dir.0.join(TX_SAVE_DIR).join(format!("{}.mwctx", uuid));
+		let mode = fs::metadata(file).unwrap().permissions().mode();
+		assert_eq!(mode & 0o777, 0o600);
 	}
 }
