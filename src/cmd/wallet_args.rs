@@ -1813,33 +1813,37 @@ where
 		}
 	};
 
-	// This will also cache the node version info for calls to foreign API check middleware
-	if let Some(v) = node_client.get_version_info() {
-		let node_version = Version::parse(&v.node_version).map_err(|e| {
-			Error::GenericError(format!(
-				"Unable to parse node version {}, {}",
-				v.node_version, e
-			))
-		})?;
-		let min_version = Version::parse(MIN_COMPAT_NODE_VERSION).map_err(|e| {
-			Error::GenericError(format!(
-				"Unable to parse minimum compatible node version {}, {}",
-				MIN_COMPAT_NODE_VERSION, e
-			))
-		})?;
-		if node_version < min_version {
-			println!("The MWC Node in use (version {}) is outdated and incompatible with this wallet version.", v.node_version);
-			println!(
-				"Please update the node to version {} or later and try again.",
-				MIN_COMPAT_NODE_VERSION
-			);
-			return Err(Error::GenericError(format!(
-				"The MWC Node in use (version {}) is outdated and incompatible with this wallet version. Please update the node to version {} or later and try again.",
-				v.node_version, MIN_COMPAT_NODE_VERSION
-			)));
-		}
+	// Check node compatibility once at startup and propagate lookup failures.
+	// Deployment must guarantee that all configured nodes run the same version,
+	// so later commands and API calls do not need another compatibility check,
+	// including after failover.
+	let v = node_client.get_version_info()?;
+	let node_version = Version::parse(&v.node_version).map_err(|e| {
+		Error::GenericError(format!(
+			"Unable to parse node version {}, {}",
+			v.node_version, e
+		))
+	})?;
+	let min_version = Version::parse(MIN_COMPAT_NODE_VERSION).map_err(|e| {
+		Error::GenericError(format!(
+			"Unable to parse minimum compatible node version {}, {}",
+			MIN_COMPAT_NODE_VERSION, e
+		))
+	})?;
+	if node_version < min_version {
+		println!(
+			"The MWC Node in use (version {}) is outdated and incompatible with this wallet version.",
+			v.node_version
+		);
+		println!(
+			"Please update the node to version {} or later and try again.",
+			MIN_COMPAT_NODE_VERSION
+		);
+		return Err(Error::GenericError(format!(
+			"The MWC Node in use (version {}) is outdated and incompatible with this wallet version. Please update the node to version {} or later and try again.",
+			v.node_version, MIN_COMPAT_NODE_VERSION
+		)));
 	}
-	// ... if node isn't available, allow offline functions
 
 	// Instantiate wallet (doesn't open the wallet)
 	let wallet = inst_wallet::<

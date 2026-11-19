@@ -23,7 +23,6 @@ use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel};
 use mwc_wallet_util::mwc_crates::futures::TryStreamExt;
 use mwc_wallet_util::mwc_crates::futures::stream::FuturesUnordered;
 use mwc_wallet_util::mwc_crates::lru::LruCache;
-use mwc_wallet_util::mwc_crates::reqwest::StatusCode;
 use mwc_wallet_util::mwc_crates::serde;
 use mwc_wallet_util::mwc_crates::serde_json;
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
@@ -57,41 +56,6 @@ const BLOCK_CACHE_MAX_ENTRIES: usize = 32;
 
 const NODE_CALL_RETRY: i32 = 2; // it is total 3 attempts  to get the data
 const NODE_VERSION_CALL_RETRY: i32 = 7; // it is total 3 attempts  to get the data
-
-#[derive(Debug)]
-struct JsonRequestError {
-	error: mwc_wallet_libwallet::Error,
-	http_status: Option<StatusCode>,
-}
-
-impl JsonRequestError {
-	fn without_http_status(error: mwc_wallet_libwallet::Error) -> Self {
-		JsonRequestError {
-			error,
-			http_status: None,
-		}
-	}
-
-	fn is_http_status(&self, status: StatusCode) -> bool {
-		self.http_status == Some(status)
-	}
-
-	fn into_wallet_error(self) -> mwc_wallet_libwallet::Error {
-		self.error
-	}
-}
-
-impl std::fmt::Display for JsonRequestError {
-	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		self.error.fmt(formatter)
-	}
-}
-
-impl From<JsonRequestError> for mwc_wallet_libwallet::Error {
-	fn from(error: JsonRequestError) -> Self {
-		error.into_wallet_error()
-	}
-}
 
 fn node_api_url(
 	node_url: &str,
@@ -361,7 +325,7 @@ impl HTTPNodeClient {
 		method: &str,
 		params: &serde_json::Value,
 		counter: i32,
-	) -> Result<(D, NodeConnectionId), JsonRequestError> {
+	) -> Result<(D, NodeConnectionId), mwc_wallet_libwallet::Error> {
 		self.send_json_request_with_decoder(method, params, counter, |value| {
 			serde_json::from_value(value).map_err(Error::from)
 		})
@@ -373,7 +337,7 @@ impl HTTPNodeClient {
 		params: &serde_json::Value,
 		counter: i32,
 		decode: F,
-	) -> Result<(D, NodeConnectionId), JsonRequestError>
+	) -> Result<(D, NodeConnectionId), mwc_wallet_libwallet::Error>
 	where
 		F: Fn(serde_json::Value) -> Result<D, Error>,
 	{
@@ -381,11 +345,9 @@ impl HTTPNodeClient {
 			self.send_json_request_async_with_decoder(method, params, counter, decode),
 		)
 		.map_err(|e| {
-			JsonRequestError::without_http_status(mwc_wallet_libwallet::Error::ClientCallback(
-				format!(
-					"send_json_request: async runtime error: {}",
-					safe_node_error(&e)
-				),
+			mwc_wallet_libwallet::Error::ClientCallback(format!(
+				"send_json_request: async runtime error: {}",
+				safe_node_error(&e)
 			))
 		})?
 	}
@@ -396,7 +358,7 @@ impl HTTPNodeClient {
 		params: &serde_json::Value,
 		mut retries_remaining: i32,
 		decode: F,
-	) -> Result<(D, NodeConnectionId), JsonRequestError>
+	) -> Result<(D, NodeConnectionId), mwc_wallet_libwallet::Error>
 	where
 		F: Fn(serde_json::Value) -> Result<D, Error>,
 	{
@@ -406,11 +368,8 @@ impl HTTPNodeClient {
 		// Enabling or sharing debug logs accepts that privacy tradeoff in exchange for
 		// request-level information that is useful when diagnosing node failures.
 		loop {
-			let (node_url, connection_id) = self
-				.node_url_with_connection()
-				.map_err(JsonRequestError::without_http_status)?;
-			let url = node_api_url(&node_url, &["v2", "foreign"])
-				.map_err(JsonRequestError::without_http_status)?;
+			let (node_url, connection_id) = self.node_url_with_connection()?;
+			let url = node_api_url(&node_url, &["v2", "foreign"])?;
 			let req = build_request(method, params);
 			let res = self
 				.state
@@ -420,7 +379,6 @@ impl HTTPNodeClient {
 
 			match res {
 				Err(e) => {
-					let http_status = e.http_status();
 					let safe_error = safe_node_error(&e);
 					if retries_remaining > 0 {
 						debug!(
@@ -433,10 +391,7 @@ impl HTTPNodeClient {
 					}
 					let report = format!("Error calling {}: {}", method, safe_error);
 					error!("{}", report);
-					return Err(JsonRequestError {
-						error: mwc_wallet_libwallet::Error::ClientCallback(report),
-						http_status,
-					});
+					return Err(mwc_wallet_libwallet::Error::ClientCallback(report));
 				}
 				Ok(inner) => match inner
 					.into_result::<serde_json::Value>(&req.id)
@@ -455,9 +410,7 @@ impl HTTPNodeClient {
 							continue;
 						}
 						error!("{}", safe_error);
-						return Err(JsonRequestError::without_http_status(
-							mwc_wallet_libwallet::Error::ClientCallback(safe_error),
-						));
+						return Err(mwc_wallet_libwallet::Error::ClientCallback(safe_error));
 					}
 				},
 			}
@@ -576,12 +529,12 @@ impl HTTPNodeClient {
 	/// numeric index may now identify a different node.
 	///
 	/// Any successful counter change invalidates all node-specific caches.
-	fn select_node_index_with_change(&self, node_index: u8, force_change: bool) {
+	fn select_node_index_with_change(&self, node_index: u64, force_change: bool) {
 		let node_count = self.state.node_url_list.len() as u64;
 		if node_count == 0 {
 			return;
 		}
-		let target_index = u64::from(node_index) % node_count;
+		let target_index = node_index % node_count;
 		let update = self.state.node_connection_counter.try_update(
 			Ordering::SeqCst,
 			Ordering::SeqCst,
@@ -614,7 +567,7 @@ impl HTTPNodeClient {
 		if self.state.node_url_list.is_empty() {
 			return Err(mwc_wallet_libwallet::Error::NodeUrlIsEmpty);
 		}
-		let connection_id = self.get_node_connection_id();
+		let connection_id = self.get_node_connection_id()?;
 		let index = usize::from(connection_id.node_index);
 		self.state
 			.node_url_list
@@ -650,19 +603,27 @@ impl HTTPNodeClient {
 		node_url_list: Vec<String>,
 		node_api_secret: Option<Zeroizing<String>>,
 	) {
-		let connection = self.get_node_connection_id();
+		// Configuration can be changed while no node is configured. Preserve the
+		// raw generation even then, without pretending a selected node exists.
+		let counter = self.state.node_connection_counter.load(Ordering::SeqCst);
+		let old_node_count = self.state.node_url_list.len() as u64;
+		let old_index = if old_node_count == 0 {
+			0
+		} else {
+			counter % old_node_count
+		};
 		self.state = Arc::new(HTTPNodeClientState::new(
 			node_url_list,
 			node_api_secret,
 			self.state.client.clone(),
-			connection.generation,
+			counter,
 		));
 		if self.state.node_url_list.is_empty() {
 			self.advance_connection_counter();
 		} else {
 			// Changing configuration changes the connection identity. Move to
 			// another counter value that still selects the same logical index.
-			self.select_node_index_with_change(connection.node_index, true);
+			self.select_node_index_with_change(old_index, true);
 		}
 	}
 
@@ -680,68 +641,47 @@ impl NodeClient for HTTPNodeClient {
 	}
 
 	fn set_node_index(&mut self, node_index: u8) {
-		self.select_node_index_with_change(node_index, false);
-	}
-	fn get_node_index(&self) -> u8 {
-		self.get_node_connection_id().node_index
+		self.select_node_index_with_change(u64::from(node_index), false);
 	}
 
-	fn get_node_connection_id(&self) -> NodeConnectionId {
+	fn get_node_connection_id(&self) -> Result<NodeConnectionId, mwc_wallet_libwallet::Error> {
+		let node_count = self.state.node_url_list.len() as u64;
+		if node_count == 0 {
+			return Err(mwc_wallet_libwallet::Error::NodeUrlIsEmpty);
+		}
 		let counter = self.state.node_connection_counter.load(Ordering::SeqCst);
-		let node_index = if self.state.node_url_list.is_empty() {
-			0
-		} else {
-			u8::try_from(counter % (self.state.node_url_list.len() as u64)).unwrap_or(0)
-		};
-		NodeConnectionId {
+		let node_index = u8::try_from(counter % node_count).map_err(|_| {
+			mwc_wallet_libwallet::Error::Node("Selected node index is out of range".into())
+		})?;
+		Ok(NodeConnectionId {
 			node_index,
 			generation: counter,
-		}
+		})
 	}
 
 	fn reset_cache(&self) {
 		self.clean_caches();
 	}
 
-	fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
-		let connection_id = self.get_node_connection_id();
+	fn get_version_info(&mut self) -> Result<NodeVersionInfo, mwc_wallet_libwallet::Error> {
+		let connection_id = self.get_node_connection_id()?;
 		if let Some(version) = self.state.node_version_info.get_value(&connection_id) {
-			return Some(version);
+			return Ok(version);
 		}
-		let retval = match self
-			.send_json_request::<GetVersionResp>("get_version", &serde_json::Value::Null, NODE_VERSION_CALL_RETRY) //mainnet has 6 nodes.
-		{
-			Ok((n, connection_id)) => (
-				NodeVersionInfo {
-					node_version: n.node_version,
-					block_header_version: n.block_header_version,
-					verified: Some(true),
-				},
-				connection_id,
-			),
-			Err(e) if e.is_http_status(StatusCode::NOT_FOUND) => {
-				// If node isn't available, allow offline functions
-				return Some(NodeVersionInfo {
-					node_version: "1.0.0".into(),
-					block_header_version: 1,
-					verified: Some(false),
-				});
-			}
-			Err(e) => {
-				let error = e.into_wallet_error();
-				let safe_error = safe_node_error(&error);
-				error!(
-					"Unable to contact Node to get version info: {:?}, {}",
-					self.node_url().map(|url| safe_node_text(&url)),
-					safe_error
-				);
-				return None;
-			}
+		let (response, connection_id) = self.send_json_request::<GetVersionResp>(
+			"get_version",
+			&serde_json::Value::Null,
+			NODE_VERSION_CALL_RETRY,
+		)?;
+		let version = NodeVersionInfo {
+			node_version: response.node_version,
+			block_header_version: response.block_header_version,
+			verified: Some(true),
 		};
 		self.state
 			.node_version_info
-			.set_value(retval.1, retval.0.clone());
-		Some(retval.0)
+			.set_value(connection_id, version.clone());
+		Ok(version)
 	}
 
 	fn test_mempool_accept(
@@ -753,11 +693,11 @@ impl NodeClient for HTTPNodeClient {
 	> {
 		// A preflight and its publication must refer to the same selected node.
 		// A retry starts a new preflight instead of silently disclosing to a fallback.
-		let connection = self.get_node_connection_id();
+		let connection = self.get_node_connection_id()?;
 		let params = serde_json::to_value([request])
 			.map_err(|e| mwc_wallet_libwallet::Error::Format(e.to_string()))?;
 		let (response, actual) = self.send_json_request("testmempoolaccept", &params, 0)?;
-		if connection != actual || actual != self.get_node_connection_id() {
+		if connection != actual || actual != self.get_node_connection_id()? {
 			return Err(mwc_wallet_libwallet::Error::Node(
 				"Node changed during preflight".into(),
 			));
@@ -773,7 +713,7 @@ impl NodeClient for HTTPNodeClient {
 	) -> Result<(), mwc_wallet_libwallet::Error> {
 		let (address, connection) = self.node_url_with_connection()?;
 		receipt.check(self, tx)?;
-		if connection != self.get_node_connection_id() {
+		if connection != self.get_node_connection_id()? {
 			return Err(mwc_wallet_libwallet::Error::Node(
 				"Node changed before publication".into(),
 			));
@@ -797,7 +737,7 @@ impl NodeClient for HTTPNodeClient {
 	/// The cached value retains the same trust as the node response; caching only
 	/// reduces requests and is not an independent chain-validation mechanism.
 	fn get_chain_tip(&self) -> Result<(u64, String, u64), mwc_wallet_libwallet::Error> {
-		let connection_id = self.get_node_connection_id();
+		let connection_id = self.get_node_connection_id()?;
 		if let Some(tip) = self.state.chain_tip.get_value(&connection_id) {
 			return Ok(tip);
 		}
@@ -819,7 +759,7 @@ impl NodeClient for HTTPNodeClient {
 
 	/// Return header info from given height
 	fn get_header_info(&self, height: u64) -> Result<HeaderInfo, mwc_wallet_libwallet::Error> {
-		let connection_id = self.get_node_connection_id();
+		let connection_id = self.get_node_connection_id()?;
 		if let Some(h) = self.state.header_info.get_value(&(connection_id, height)) {
 			return Ok(h);
 		}
@@ -1160,7 +1100,7 @@ impl NodeClient for HTTPNodeClient {
 		let mut result_blocks: Vec<mwc_api::BlockPrintable> = Vec::new();
 		let mut height = start_height;
 		let mut done = false;
-		let expected_connection = self.get_node_connection_id();
+		let expected_connection = self.get_node_connection_id()?;
 		let context_id = self.state.client.context_id();
 
 		while !done && height <= end_height {
@@ -1238,7 +1178,7 @@ impl NodeClient for HTTPNodeClient {
 					}
 				}
 			}
-			let current_connection = self.get_node_connection_id();
+			let current_connection = self.get_node_connection_id()?;
 			if current_connection != expected_connection {
 				return Err(mwc_wallet_libwallet::Error::Node(format!(
 					"get_blocks_by_height changed node while fetching a block range; expected {:?}, current {:?}. Partial results were discarded",
@@ -1411,7 +1351,7 @@ mod tests {
 		};
 		use mwc_wallet_util::mwc_core::core::{FeeFields, KernelFeatures};
 
-		let client = HTTPNodeClient::new(0, vec![], None).unwrap();
+		let client = HTTPNodeClient::new(0, vec!["http://node.invalid".into()], None).unwrap();
 		let request = MempoolAcceptRequest::single(PreflightTransaction {
 			is_complete: false,
 			inputs: vec![],
@@ -1746,27 +1686,20 @@ mod tests {
 		assert!(client.get_connected_peer_info().unwrap().is_empty());
 		failed_server.join().unwrap();
 		working_server.join().unwrap();
-		assert_eq!(client.get_node_connection_id().node_index, 1);
+		assert_eq!(client.get_node_connection_id().unwrap().node_index, 1);
 	}
 
 	#[test]
-	fn version_fallback_requires_exact_http_not_found_status() {
-		let text_only_404 =
-			JsonRequestError::without_http_status(mwc_wallet_libwallet::Error::ClientCallback(
-				"Cannot parse JSON response at column 404".to_owned(),
-			));
-		assert!(!text_only_404.is_http_status(StatusCode::NOT_FOUND));
-
-		let not_found = JsonRequestError {
-			error: mwc_wallet_libwallet::Error::ClientCallback("not found".to_owned()),
-			http_status: Some(StatusCode::NOT_FOUND),
-		};
-		assert!(not_found.is_http_status(StatusCode::NOT_FOUND));
-		assert!(!not_found.is_http_status(StatusCode::INTERNAL_SERVER_ERROR));
+	fn version_lookup_propagates_missing_node_error() {
+		let mut client = HTTPNodeClient::new(0, Vec::new(), None).unwrap();
+		assert!(matches!(
+			client.get_version_info(),
+			Err(mwc_wallet_libwallet::Error::NodeUrlIsEmpty)
+		));
 	}
 
 	#[test]
-	fn version_fallback_does_not_accept_404_in_json_rpc_error_text() {
+	fn version_lookup_propagates_json_rpc_error() {
 		mwc_util::init_global_runtime().unwrap();
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let body = serde_json::json!({
@@ -1785,22 +1718,26 @@ mod tests {
 		let version = client.get_version_info();
 		server.join().unwrap();
 
-		assert!(version.is_none());
+		assert!(
+			matches!(version, Err(mwc_wallet_libwallet::Error::ClientCallback(message))
+			if message.contains("unrelated error containing 404"))
+		);
 	}
 
 	#[test]
-	fn version_fallback_accepts_actual_http_not_found() {
+	fn version_lookup_propagates_http_not_found() {
 		mwc_util::init_global_runtime().unwrap();
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 		let (node_url, server) = serve_version_response("404 Not Found", "");
 		let mut client = HTTPNodeClient::new(0, vec![node_url], None).unwrap();
 
-		let version = client.get_version_info().unwrap();
+		let version = client.get_version_info();
 		server.join().unwrap();
 
-		assert_eq!(version.node_version, "1.0.0");
-		assert_eq!(version.block_header_version, 1);
-		assert_eq!(version.verified, Some(false));
+		assert!(
+			matches!(version, Err(mwc_wallet_libwallet::Error::ClientCallback(message))
+			if message.contains("404"))
+		);
 	}
 
 	#[test]
@@ -1822,18 +1759,18 @@ mod tests {
 			}),
 		);
 		let mut client = HTTPNodeClient::new(0, vec![failed_url, working_url], None).unwrap();
-		let initial_connection = client.get_node_connection_id();
+		let initial_connection = client.get_node_connection_id().unwrap();
 		let mut request = client.clone_for_request();
 		assert_eq!(request.get_version_info().unwrap().node_version, "7.0.0");
 		failed_server.join().unwrap();
 		working_server.join().unwrap();
-		let working_connection = request.get_node_connection_id();
+		let working_connection = request.get_node_connection_id().unwrap();
 		assert_eq!(working_connection.node_index, 1);
 		assert_ne!(working_connection, initial_connection);
 		drop(request);
 
 		// Both servers have stopped: these calls must reuse the successful lookup.
-		assert_eq!(client.get_node_connection_id(), working_connection);
+		assert_eq!(client.get_node_connection_id().unwrap(), working_connection);
 		assert_eq!(
 			client
 				.clone_for_request()
@@ -1865,9 +1802,9 @@ mod tests {
 		);
 		let mut client = HTTPNodeClient::new(0, vec![old_url.clone()], None).unwrap();
 		let mut old_request = client.clone_for_request();
-		let old_connection = old_request.get_node_connection_id();
+		let old_connection = old_request.get_node_connection_id().unwrap();
 		client.set_node_url(vec![new_url.clone()]).unwrap();
-		assert_ne!(client.get_node_connection_id(), old_connection);
+		assert_ne!(client.get_node_connection_id().unwrap(), old_connection);
 		assert_eq!(old_request.node_url().unwrap(), old_url);
 
 		// A request acquired before the configuration change completes afterward.
@@ -1898,9 +1835,9 @@ mod tests {
 			HTTPNodeClient::new(0, vec![url], Some(Zeroizing::new("old-secret".to_owned())))
 				.unwrap();
 		let mut old_request = client.clone_for_request();
-		let old_connection = old_request.get_node_connection_id();
+		let old_connection = old_request.get_node_connection_id().unwrap();
 		client.set_node_api_secret(Some(Zeroizing::new("new-secret".to_owned())));
-		let new_connection = client.get_node_connection_id();
+		let new_connection = client.get_node_connection_id().unwrap();
 		assert_ne!(new_connection, old_connection);
 		assert_eq!(new_connection.node_index, old_connection.node_index);
 		assert_eq!(
@@ -2047,7 +1984,7 @@ mod tests {
 		client.reset_cache();
 		// A response from a request started before reset_cache can arrive now.
 		client.state.chain_tip.set_value(
-			client.get_node_connection_id(),
+			client.get_node_connection_id().unwrap(),
 			(10, "old-tip".to_owned(), 100),
 		);
 		assert_eq!(client.get_chain_tip().unwrap().0, 10);
@@ -2093,7 +2030,7 @@ mod tests {
 			client.reset_cache();
 			// Model an old in-flight response repopulating the header cache.
 			client.state.header_info.set_value(
-				(client.get_node_connection_id(), 10),
+				(client.get_node_connection_id().unwrap(), 10),
 				HeaderInfo {
 					height: 10,
 					hash: "old-header".to_owned(),
@@ -2144,7 +2081,7 @@ mod tests {
 			);
 			let client = HTTPNodeClient::new(0, vec![node_url], None).unwrap();
 			client.state.header_info.set_value(
-				(client.get_node_connection_id(), 10),
+				(client.get_node_connection_id().unwrap(), 10),
 				HeaderInfo {
 					height: 10,
 					hash: "header-fork".to_owned(),
@@ -2237,7 +2174,7 @@ mod tests {
 
 		let original_url = "https://original-node.example".to_owned();
 		let mut client = HTTPNodeClient::new(0, vec![original_url.clone()], None).unwrap();
-		let original_connection = client.get_node_connection_id();
+		let original_connection = client.get_node_connection_id().unwrap();
 		assert!(
 			client
 				.set_node_url(vec![
@@ -2247,14 +2184,17 @@ mod tests {
 				.is_err()
 		);
 		assert_eq!(client.node_url().unwrap(), original_url);
-		assert_eq!(client.get_node_connection_id(), original_connection);
+		assert_eq!(
+			client.get_node_connection_id().unwrap(),
+			original_connection
+		);
 	}
 
 	#[test]
 	fn cloned_clients_do_not_share_configuration_or_caches() -> Result<(), String> {
 		let original = HTTPNodeClient::new(0, vec!["http://node-0.invalid".to_owned()], None)
 			.map_err(|e| e.to_string())?;
-		let original_connection = original.get_node_connection_id();
+		let original_connection = original.get_node_connection_id().unwrap();
 		let original_tip = (10, "node-0-tip".to_owned(), 100);
 		original
 			.state
@@ -2279,7 +2219,10 @@ mod tests {
 			original.node_url().map_err(|e| e.to_string())?,
 			"http://node-0.invalid"
 		);
-		assert_eq!(original.get_node_connection_id(), original_connection);
+		assert_eq!(
+			original.get_node_connection_id().unwrap(),
+			original_connection
+		);
 		assert_eq!(
 			original.state.chain_tip.get_value(&original_connection),
 			Some(original_tip)
@@ -2288,7 +2231,10 @@ mod tests {
 			cloned.node_url().map_err(|e| e.to_string())?,
 			"http://new-node-0.invalid"
 		);
-		assert_ne!(cloned.get_node_connection_id(), original_connection);
+		assert_ne!(
+			cloned.get_node_connection_id().unwrap(),
+			original_connection
+		);
 		assert!(
 			cloned
 				.state
@@ -2310,7 +2256,7 @@ mod tests {
 			None,
 		)
 		.map_err(|e| e.to_string())?;
-		let node_0 = client.get_node_connection_id();
+		let node_0 = client.get_node_connection_id().unwrap();
 		client
 			.state
 			.chain_tip
@@ -2336,7 +2282,7 @@ mod tests {
 		);
 
 		client.clone_for_request().increase_index();
-		let node_1 = client.get_node_connection_id();
+		let node_1 = client.get_node_connection_id().unwrap();
 		assert_eq!(node_1.node_index, 1);
 		assert_ne!(node_1, node_0);
 		assert!(client.state.node_version_info.get_value(&node_0).is_none());
@@ -2344,7 +2290,7 @@ mod tests {
 		assert!(client.state.header_info.get_value(&(node_0, 10)).is_none());
 
 		client.increase_index();
-		let node_0_again = client.get_node_connection_id();
+		let node_0_again = client.get_node_connection_id().unwrap();
 		assert_eq!(node_0_again.node_index, 0);
 		assert_ne!(node_0_again, node_0);
 
@@ -2353,7 +2299,7 @@ mod tests {
 			.node_connection_counter
 			.store(u64::MAX, Ordering::SeqCst);
 		client.increase_index();
-		let wrapped = client.get_node_connection_id();
+		let wrapped = client.get_node_connection_id().unwrap();
 		assert_eq!(wrapped.generation, 0);
 		assert_eq!(wrapped.node_index, 0);
 		Ok(())
@@ -2371,15 +2317,15 @@ mod tests {
 			None,
 		)
 		.map_err(|e| e.to_string())?;
-		let failed_connection = client.get_node_connection_id();
+		let failed_connection = client.get_node_connection_id().unwrap();
 		client.increase_index_if_current(failed_connection);
-		let node_1 = client.get_node_connection_id();
+		let node_1 = client.get_node_connection_id().unwrap();
 		assert_eq!(node_1.node_index, 1);
 
 		client
 			.clone_for_request()
 			.increase_index_if_current(failed_connection);
-		assert_eq!(client.get_node_connection_id(), node_1);
+		assert_eq!(client.get_node_connection_id().unwrap(), node_1);
 		Ok(())
 	}
 
@@ -2397,7 +2343,7 @@ mod tests {
 		.map_err(|e| e.to_string())?;
 
 		client.set_node_index(2);
-		let selected = client.get_node_connection_id();
+		let selected = client.get_node_connection_id().unwrap();
 		assert_eq!(selected.node_index, 2);
 		assert_eq!(u64::from(selected.node_index), selected.generation % 3);
 
@@ -2408,11 +2354,37 @@ mod tests {
 				"http://new-node-2.invalid".to_owned(),
 			])
 			.map_err(|e| e.to_string())?;
-		let replaced = client.get_node_connection_id();
+		let replaced = client.get_node_connection_id().unwrap();
 		assert_eq!(replaced.node_index, 2);
 		assert_ne!(replaced, selected);
 		assert_eq!(u64::from(replaced.node_index), replaced.generation % 3);
 		Ok(())
+	}
+
+	#[test]
+	fn connection_lookup_fails_without_a_configured_node_and_recovers() {
+		let mut client = HTTPNodeClient::new(0, Vec::new(), None).unwrap();
+		assert!(matches!(
+			client.get_node_connection_id(),
+			Err(mwc_wallet_libwallet::Error::NodeUrlIsEmpty)
+		));
+		assert!(client.get_node_index().is_err());
+		client.set_node_api_secret(Some(Zeroizing::new("test-secret".into())));
+		client
+			.set_node_url(vec!["http://node.invalid".into()])
+			.unwrap();
+		let selected = client.get_node_connection_id().unwrap();
+		assert_eq!(selected.node_index, 0);
+		assert_eq!(client.get_node_index().unwrap(), selected.node_index);
+		client.set_node_url(Vec::new()).unwrap();
+		assert!(matches!(
+			client.get_node_connection_id(),
+			Err(mwc_wallet_libwallet::Error::NodeUrlIsEmpty)
+		));
+		client
+			.set_node_url(vec!["http://node.invalid".into()])
+			.unwrap();
+		assert!(client.get_node_connection_id().unwrap().generation > selected.generation);
 	}
 
 	#[test]
@@ -2432,7 +2404,7 @@ mod tests {
 			threads.push(thread::spawn(move || {
 				for _ in 0..1_000 {
 					client.increase_index();
-					let connection = client.get_node_connection_id();
+					let connection = client.get_node_connection_id().unwrap();
 					assert_eq!(u64::from(connection.node_index), connection.generation % 2);
 				}
 			}));
@@ -2442,7 +2414,7 @@ mod tests {
 				.join()
 				.map_err(|_| "Node index test thread terminated unexpectedly".to_owned())?;
 		}
-		assert_eq!(client.get_node_connection_id().generation, 8_000);
+		assert_eq!(client.get_node_connection_id().unwrap().generation, 8_000);
 		assert_eq!(
 			client.node_url().map_err(|e| e.to_string())?,
 			"http://node-0.invalid"

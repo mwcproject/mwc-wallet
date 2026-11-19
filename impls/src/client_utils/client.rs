@@ -42,15 +42,6 @@ pub enum Error {
 	ResponseError(String),
 }
 
-impl Error {
-	pub(crate) fn http_status(&self) -> Option<reqwest::StatusCode> {
-		match self {
-			Error::HttpStatus(status) => Some(*status),
-			_ => None,
-		}
-	}
-}
-
 #[derive(Clone)]
 pub struct Client {
 	context_id: u32,

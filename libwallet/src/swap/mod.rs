@@ -439,8 +439,11 @@ mod tests {
 		fn set_node_index(&mut self, _node_index: u8) {
 			unimplemented!()
 		}
-		fn get_node_index(&self) -> u8 {
-			0
+		fn get_node_connection_id(&self) -> Result<crate::NodeConnectionId, crate::Error> {
+			Ok(crate::NodeConnectionId {
+				node_index: 0,
+				generation: 0,
+			})
 		}
 		fn get_chain_tip(&self) -> Result<(u64, String, u64), crate::Error> {
 			let state = self.state.lock();
@@ -664,7 +667,7 @@ mod tests {
 
 			Ok(())
 		}
-		fn get_version_info(&mut self) -> Option<crate::NodeVersionInfo> {
+		fn get_version_info(&mut self) -> Result<crate::NodeVersionInfo, crate::Error> {
 			unimplemented!()
 		}
 		fn get_outputs_from_node(

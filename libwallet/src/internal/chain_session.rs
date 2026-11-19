@@ -34,7 +34,7 @@ impl NodeReadSession {
 	{
 		client.reset_cache();
 		let (height, hash, _) = client.get_chain_tip_fresh()?;
-		let connection = client.get_node_connection_id();
+		let connection = client.get_node_connection_id()?;
 		let session = Self {
 			connection,
 			anchor: ChainTip { height, hash },
@@ -51,7 +51,7 @@ impl NodeReadSession {
 	{
 		client.reset_cache();
 		let header = client.get_header_info_fresh(anchor.height)?;
-		let connection = client.get_node_connection_id();
+		let connection = client.get_node_connection_id()?;
 		let session = Self { connection, anchor };
 		session.ensure_connection(client, operation)?;
 		if header.hash != session.anchor.hash {
@@ -69,7 +69,7 @@ impl NodeReadSession {
 	where
 		C: NodeClient,
 	{
-		let actual = client.get_node_connection_id();
+		let actual = client.get_node_connection_id()?;
 		if actual != self.connection {
 			return Err(Error::Node(format!(
 				"{} changed node while reading chain state; expected {:?}, current {:?}. Partial results were discarded",

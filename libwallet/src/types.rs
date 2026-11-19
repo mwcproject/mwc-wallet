@@ -547,18 +547,15 @@ pub trait NodeClient: Send + Sync + Clone {
 	/// Set the node index
 	fn set_node_index(&mut self, index: u8);
 
-	/// Set the node index
-	fn get_node_index(&self) -> u8;
-
-	/// Return an identifier that changes whenever the selected node changes.
-	///
-	/// Clients without automatic failover can use the default implementation.
-	fn get_node_connection_id(&self) -> NodeConnectionId {
-		NodeConnectionId {
-			node_index: self.get_node_index(),
-			generation: 0,
-		}
+	/// Return the index from the current authoritative connection identity.
+	fn get_node_index(&self) -> Result<u8, Error> {
+		Ok(self.get_node_connection_id()?.node_index)
 	}
+
+	/// Resolve the current transport route. The identity must change whenever
+	/// the selected node changes. Propagate lookup/selection failures instead of
+	/// returning a stale cached identity. Fixed-node clients may use generation 0.
+	fn get_node_connection_id(&self) -> Result<NodeConnectionId, Error>;
 
 	/// Reset cache data
 	fn reset_cache(&self);
@@ -578,9 +575,10 @@ pub trait NodeClient: Send + Sync + Clone {
 		receipt: crate::transaction_preflight::PreflightReceipt,
 	) -> Result<(), Error>;
 
-	/// Returns the api version string and block header version as reported
-	/// by the node. Result can be cached for later use
-	fn get_version_info(&mut self) -> Option<NodeVersionInfo>;
+	/// Return the API version string and block header version reported by the node.
+	/// Successful results may be cached. Propagate lookup failures; callers that
+	/// do not need node metadata should skip the lookup explicitly.
+	fn get_version_info(&mut self) -> Result<NodeVersionInfo, Error>;
 
 	/// retrieves the current tip (height, hash) from the specified mwc node
 	/// (<height>, <hash>, <total difficulty>)

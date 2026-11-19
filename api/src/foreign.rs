@@ -273,7 +273,7 @@ where
 				wallet_lock!(self.wallet_inst, w);
 				w.w2n_client().clone_for_request()
 			};
-			let version_info = node_client.get_version_info();
+			let version_info = Some(node_client.get_version_info()?);
 			m(ForeignCheckMiddlewareFn::CheckVersion, version_info, None)?;
 		}
 		foreign::check_version()
@@ -387,7 +387,7 @@ where
 		if let Some(m) = self.middleware.as_ref() {
 			let version_info = {
 				wallet_lock!(self.wallet_inst, w);
-				w.w2n_client().get_version_info()
+				Some(w.w2n_client().get_version_info()?)
 			};
 			m(
 				ForeignCheckMiddlewareFn::VerifySlateMessages,
@@ -501,7 +501,7 @@ where
 			if let Some(m) = self.middleware.as_ref() {
 				m(
 					ForeignCheckMiddlewareFn::ReceiveTx,
-					w.w2n_client().get_version_info(),
+					Some(w.w2n_client().get_version_info()?),
 					Some(slate),
 				)?;
 			}
@@ -659,7 +659,7 @@ where
 		if let Some(m) = self.middleware.as_ref() {
 			m(
 				ForeignCheckMiddlewareFn::FinalizeInvoiceTx,
-				w.w2n_client().get_version_info(),
+				Some(w.w2n_client().get_version_info()?),
 				Some(slate),
 			)?;
 		}

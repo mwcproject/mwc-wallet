@@ -696,7 +696,7 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let expected_connection = client.get_node_connection_id();
+	let expected_connection = client.get_node_connection_id()?;
 	collect_chain_outputs_bound(
 		secp,
 		context_id,
@@ -816,7 +816,7 @@ where
 							batch_size,
 						)?;
 					let fetch_elapsed = fetch_started.elapsed();
-					let actual_connection = client.get_node_connection_id();
+					let actual_connection = client.get_node_connection_id()?;
 					if actual_connection != expected_connection {
 						return Err(Error::Node(format!(
 							"Output scan changed node while retrieving output pages; expected {:?}, current {:?}. Partial results were discarded",
@@ -6169,6 +6169,7 @@ mod scan_consistency_tests {
 	#[derive(Clone)]
 	struct ScanConsistencyNodeClient {
 		connection: Arc<Mutex<NodeConnectionId>>,
+		connection_error: Arc<Mutex<Option<String>>>,
 		tip_height: Arc<Mutex<u64>>,
 		header_hash: Arc<Mutex<String>>,
 		body_branch: Arc<Mutex<String>>,
@@ -6187,6 +6188,7 @@ mod scan_consistency_tests {
 					node_index: 0,
 					generation: 0,
 				})),
+				connection_error: Arc::new(Mutex::new(None)),
 				tip_height: Arc::new(Mutex::new(10)),
 				header_hash: Arc::new(Mutex::new(header_hash.to_owned())),
 				body_branch: Arc::new(Mutex::new(header_hash.to_owned())),
@@ -6263,12 +6265,11 @@ mod scan_consistency_tests {
 			};
 		}
 
-		fn get_node_index(&self) -> u8 {
-			self.connection.lock().node_index
-		}
-
-		fn get_node_connection_id(&self) -> NodeConnectionId {
-			*self.connection.lock()
+		fn get_node_connection_id(&self) -> Result<NodeConnectionId, Error> {
+			if let Some(error) = self.connection_error.lock().as_ref() {
+				return Err(Error::Node(error.clone()));
+			}
+			Ok(*self.connection.lock())
 		}
 
 		fn reset_cache(&self) {
@@ -6297,8 +6298,10 @@ mod scan_consistency_tests {
 			))
 		}
 
-		fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
-			None
+		fn get_version_info(&mut self) -> Result<NodeVersionInfo, Error> {
+			Err(Error::Node(
+				"Version lookup is not supported by the scan fixture".into(),
+			))
 		}
 
 		fn get_chain_tip(&self) -> Result<(u64, String, u64), Error> {
@@ -6416,6 +6419,23 @@ mod scan_consistency_tests {
 			_threads_number: usize,
 		) -> Result<Vec<mwc_api::BlockPrintable>, Error> {
 			Ok(Vec::new())
+		}
+	}
+
+	#[test]
+	fn node_read_session_propagates_connection_lookup_failures() {
+		let client = ScanConsistencyNodeClient::new("tip-a", false);
+		let session = NodeReadSession::start(&client, "Session test").unwrap();
+		*client.connection_error.lock() = Some("node identity unavailable".into());
+		for result in [
+			NodeReadSession::start(&client, "Session test").map(|_| ()),
+			NodeReadSession::bind(&client, session.anchor.clone(), "Session test").map(|_| ()),
+			session.ensure_connection(&client, "Session test"),
+			client.get_node_index().map(|_| ()),
+		] {
+			assert!(
+				matches!(result, Err(Error::Node(message)) if message == "node identity unavailable")
+			);
 		}
 	}
 
@@ -6692,6 +6712,7 @@ mod scan_consistency_tests {
 			Success,
 			CorruptProof,
 			NodeError,
+			ConnectionError,
 			NodeChange,
 			DuplicateOutput,
 			Interrupted,
@@ -6719,6 +6740,7 @@ mod scan_consistency_tests {
 				Case::Success,
 				Case::CorruptProof,
 				Case::NodeError,
+				Case::ConnectionError,
 				Case::NodeChange,
 				Case::DuplicateOutput,
 				Case::Interrupted,
@@ -6744,7 +6766,8 @@ mod scan_consistency_tests {
 				let (fetch_tx, fetch_rx) = mpsc::channel();
 				let mut client = ScanConsistencyNodeClient::new("tip-a", false);
 				let connection = client.connection.clone();
-				let expected_connection = client.get_node_connection_id();
+				let connection_error = client.connection_error.clone();
+				let expected_connection = client.get_node_connection_id()?;
 				client.output_page_handler = Some(Arc::new(move |start, end, max| {
 					assert_ne!(std::thread::current().id(), caller_thread);
 					assert_eq!(global::get_chain_type(context_id), ChainTypes::Floonet);
@@ -6764,6 +6787,10 @@ mod scan_consistency_tests {
 							match case {
 								Case::NodeError => {
 									return Err(Error::Node("prefetch failed".into()));
+								}
+								Case::ConnectionError => {
+									*connection_error.lock() =
+										Some("node identity unavailable".into());
 								}
 								Case::NodeChange => {
 									*connection.lock() = NodeConnectionId {
@@ -6864,6 +6891,11 @@ mod scan_consistency_tests {
 					Case::CorruptProof => assert!(matches!(scanned, Err(Error::Secp(_)))),
 					Case::NodeError => {
 						assert!(matches!(scanned, Err(Error::Node(msg)) if msg == "prefetch failed"))
+					}
+					Case::ConnectionError => {
+						assert!(
+							matches!(scanned, Err(Error::Node(msg)) if msg == "node identity unavailable")
+						)
 					}
 					Case::NodeChange => assert!(
 						scanned

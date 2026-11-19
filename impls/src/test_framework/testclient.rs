@@ -1035,13 +1035,23 @@ impl NodeClient for LocalWalletClient {
 	}
 	fn set_node_url(&mut self, _node_url: Vec<String>) {}*/
 	fn set_node_index(&mut self, _node_index: u8) {}
-	fn get_node_index(&self) -> u8 {
-		0
+	fn get_node_connection_id(
+		&self,
+	) -> Result<mwc_wallet_libwallet::NodeConnectionId, mwc_wallet_libwallet::Error> {
+		Ok(mwc_wallet_libwallet::NodeConnectionId {
+			node_index: 0,
+			generation: 0,
+		})
 	}
 	//fn set_node_api_secret(&mut self, _node_api_secret: Option<String>) {}
 	fn reset_cache(&self) {}
-	fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
-		None
+	fn get_version_info(&mut self) -> Result<NodeVersionInfo, mwc_wallet_libwallet::Error> {
+		// This in-process fixture implements the current node protocol.
+		Ok(NodeVersionInfo {
+			node_version: env!("CARGO_PKG_VERSION").to_owned(),
+			block_header_version: mwc_wallet_libwallet::slate_versions::MWC_BLOCK_HEADER_VERSION,
+			verified: Some(true),
+		})
 	}
 
 	fn test_mempool_accept(

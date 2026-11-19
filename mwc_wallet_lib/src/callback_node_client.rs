@@ -20,8 +20,11 @@ use mwc_wallet_impls::node_clients::resp_types::{GetTipResp, GetVersionResp};
 use mwc_wallet_impls::node_clients::{is_kernel_not_found_error, validate_located_kernel_response};
 use mwc_wallet_libwallet::slate_versions::v3::transaction_to_legacy_json;
 use mwc_wallet_libwallet::{
-	Error, HeaderInfo, NodeClient, NodeHeaderLink, NodeOutputDetails, NodeVersionInfo,
+	Error, HeaderInfo, NodeClient, NodeConnectionId, NodeHeaderLink, NodeOutputDetails,
+	NodeVersionInfo,
 };
+#[cfg(test)]
+use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_api::{
 	BlockHeaderPrintable, BlockPrintable, LocatedTxKernel, OutputListing, OutputPrintable,
 	OutputType, json_rpc,
@@ -127,8 +130,10 @@ impl CallbackNodeClient {
 		&self,
 		method: &str,
 		params: &serde_json::Value,
+		expected_connection: Option<NodeConnectionId>,
 	) -> Result<D, Error> {
-		let (node_resp, request_id) = self.process_request_raw(method, params)?;
+		let (node_resp, request_id) =
+			self.process_request_raw(method, params, expected_connection)?;
 
 		match node_resp.into_result(&request_id) {
 			Ok(r) => Ok(r),
@@ -150,9 +155,10 @@ impl CallbackNodeClient {
 		&self,
 		method: &str,
 		params: &serde_json::Value,
+		expected_connection: Option<NodeConnectionId>,
 	) -> Result<(Response, serde_json::Value), Error> {
 		let (req, request_id) = self
-			.build_request(method, params)
+			.build_request(method, params, expected_connection)
 			.map_err(Error::ClientCallback)?;
 		let c_req = CString::new(req)
 			.map_err(|e| Error::IO(format!("Unable convert string into C format, {}", e)))?;
@@ -198,43 +204,67 @@ impl CallbackNodeClient {
 		&self,
 		method: &str,
 		params: &serde_json::Value,
+		expected_connection: Option<NodeConnectionId>,
 	) -> Result<(String, serde_json::Value), String> {
 		let request_id = self.n.fetch_add(1, Ordering::Relaxed);
 		let req = json_rpc::build_request(request_id, method, params);
-		let req_json: serde_json::Value = serde_json::to_value(&req)
+		let req_json = serde_json::to_string(&req)
 			.map_err(|e| format!("Unable convert {} request into json, {}", method, e))?;
 
-		let req_json_string = serde_json::to_string(&req_json)
+		// Versioned local callback envelope. The host strips it before network I/O.
+		// RPC JSON and generations use strings to preserve all u64 bits in the host.
+		let envelope = json!({
+			"wallet_node_protocol": 1,
+			"request": req_json,
+			"expected_connection": expected_connection.map(|connection| json!({
+				"node_index": connection.node_index,
+				"generation": connection.generation.to_string(),
+			})),
+		});
+		let req_json_string = serde_json::to_string(&envelope)
 			.map_err(|e| format!("Unable convert {} request into json string, {}", method, e))?;
 		Ok((req_json_string, serde_json::Value::from(request_id)))
 	}
 }
 
 impl NodeClient for CallbackNodeClient {
+	// The host owns node selection; Rust obtains the actual route through its callback.
 	fn set_node_index(&mut self, _index: u8) {}
 
-	fn get_node_index(&self) -> u8 {
-		0
+	fn get_node_connection_id(&self) -> Result<NodeConnectionId, Error> {
+		#[derive(serde::Deserialize)]
+		#[serde(crate = "serde", deny_unknown_fields)]
+		struct Connection {
+			node_index: u8,
+			generation: String,
+		}
+		let result: Connection =
+			self.process_request("wallet_get_node_connection", &serde_json::Value::Null, None)?;
+		let generation = result
+			.generation
+			.parse::<u64>()
+			.map_err(|_| Error::ClientCallback("Invalid node connection generation".into()))?;
+		if result.generation != generation.to_string() {
+			return Err(Error::ClientCallback(
+				"Invalid node connection generation".into(),
+			));
+		}
+		Ok(NodeConnectionId {
+			node_index: result.node_index,
+			generation,
+		})
 	}
 
 	fn reset_cache(&self) {}
 
-	fn get_version_info(&mut self) -> Option<NodeVersionInfo> {
-		let retval =
-			match self.process_request::<GetVersionResp>("get_version", &serde_json::Value::Null) {
-				Ok(n) => NodeVersionInfo {
-					node_version: n.node_version,
-					block_header_version: n.block_header_version,
-					verified: Some(true),
-				},
-				Err(e) => {
-					// If node isn't available, allow offline functions
-					// unfortunately have to parse string due to error structure
-					error!("Unable to contact Node to get version info: {}", e);
-					return None;
-				}
-			};
-		Some(retval)
+	fn get_version_info(&mut self) -> Result<NodeVersionInfo, Error> {
+		let response =
+			self.process_request::<GetVersionResp>("get_version", &serde_json::Value::Null, None)?;
+		Ok(NodeVersionInfo {
+			node_version: response.node_version,
+			block_header_version: response.block_header_version,
+			verified: Some(true),
+		})
 	}
 
 	fn test_mempool_accept(
@@ -242,7 +272,7 @@ impl NodeClient for CallbackNodeClient {
 		request: &mwc_wallet_libwallet::transaction_preflight::MempoolAcceptRequest,
 	) -> Result<mwc_wallet_libwallet::transaction_preflight::MempoolAcceptResponse, Error> {
 		let params = serde_json::to_value([request]).map_err(|e| Error::Format(e.to_string()))?;
-		self.process_request("testmempoolaccept", &params)
+		self.process_request("testmempoolaccept", &params, None)
 	}
 
 	fn post_tx(
@@ -251,15 +281,17 @@ impl NodeClient for CallbackNodeClient {
 		fluff: bool,
 		receipt: mwc_wallet_libwallet::transaction_preflight::PreflightReceipt,
 	) -> Result<(), Error> {
-		receipt.check(self, tx)?;
+		let connection = receipt.check(self, tx)?;
 		let params = json!([transaction_to_legacy_json(tx)?, fluff]);
-		self.process_request::<()>("push_transaction", &params)?;
-		Ok(())
+		// The host checks this exact route again under its send mutex. A cached
+		// Rust identity check alone cannot close the selection-to-send race.
+		self.process_request("push_transaction", &params, Some(connection))
 	}
 
 	/// Return the chain tip from a given node
 	fn get_chain_tip(&self) -> Result<(u64, String, u64), Error> {
-		let result = self.process_request::<GetTipResp>("get_tip", &serde_json::Value::Null)?;
+		let result =
+			self.process_request::<GetTipResp>("get_tip", &serde_json::Value::Null, None)?;
 		let res = (
 			result.height,
 			result.last_block_pushed,
@@ -271,7 +303,7 @@ impl NodeClient for CallbackNodeClient {
 	/// Return header info from given height
 	fn get_header_info(&self, height: u64) -> Result<HeaderInfo, Error> {
 		let params = json!([Some(height), None::<Option<String>>, None::<Option<String>>]);
-		let r = self.process_request::<BlockHeaderPrintable>("get_header", &params)?;
+		let r = self.process_request::<BlockHeaderPrintable>("get_header", &params, None)?;
 
 		if r.height != height {
 			return Err(Error::Node(format!(
@@ -292,7 +324,7 @@ impl NodeClient for CallbackNodeClient {
 
 	fn get_header_by_hash(&self, hash: &str) -> Result<NodeHeaderLink, Error> {
 		let params = json!([null, hash, null]);
-		let header = self.process_request::<BlockHeaderPrintable>("get_header", &params)?;
+		let header = self.process_request::<BlockHeaderPrintable>("get_header", &params, None)?;
 		if header.hash != hash {
 			return Err(Error::Node(format!(
 				"CallbackNodeClient::get_header_by_hash, requested hash {}, received {}",
@@ -311,6 +343,7 @@ impl NodeClient for CallbackNodeClient {
 		let res = self.process_request::<Vec<PeerInfoDisplayLegacy>>(
 			"get_connected_peers",
 			&serde_json::Value::Null,
+			None,
 		)?;
 		Ok(res)
 	}
@@ -324,7 +357,7 @@ impl NodeClient for CallbackNodeClient {
 	) -> Result<Option<(TxKernel, u64, u64)>, Error> {
 		let params = json!([excess.0.as_ref().to_hex(), min_height, max_height]);
 
-		let (response, request_id) = self.process_request_raw("get_kernel", &params)?;
+		let (response, request_id) = self.process_request_raw("get_kernel", &params, None)?;
 		match response.into_result::<LocatedTxKernel>(&request_id) {
 			Ok(response) => {
 				validate_located_kernel_response(excess, min_height, max_height, response).map(Some)
@@ -351,7 +384,8 @@ impl NodeClient for CallbackNodeClient {
 
 		for commits in query_params.chunks(200) {
 			let params = json!([commits, null, null, false, false]);
-			let response = self.process_request::<serde_json::Value>("get_outputs", &params)?;
+			let response =
+				self.process_request::<serde_json::Value>("get_outputs", &params, None)?;
 			for out in deserialize_output_printables_with_context(self.context_id, response)? {
 				if out.spent {
 					continue;
@@ -393,7 +427,8 @@ impl NodeClient for CallbackNodeClient {
 			Vec::new();
 
 		let params = json!([start_index, end_index, max_outputs, Some(true)]);
-		let response = self.process_request::<serde_json::Value>("get_unspent_outputs", &params)?;
+		let response =
+			self.process_request::<serde_json::Value>("get_unspent_outputs", &params, None)?;
 		let res = deserialize_output_listing_with_context(self.context_id, response)?;
 
 		// We asked for unspent outputs via the api but defensively filter out spent outputs just in case.
@@ -441,7 +476,8 @@ impl NodeClient for CallbackNodeClient {
 		end_height: Option<u64>,
 	) -> Result<(u64, u64), Error> {
 		let params = json!([start_height, end_height]);
-		let response = self.process_request::<serde_json::Value>("get_pmmr_indices", &params)?;
+		let response =
+			self.process_request::<serde_json::Value>("get_pmmr_indices", &params, None)?;
 		let res = deserialize_output_listing_with_context(self.context_id, response)?;
 		Ok((res.last_retrieved_index, res.highest_index))
 	}
@@ -472,7 +508,7 @@ impl NodeClient for CallbackNodeClient {
 		for height in start_height..=end_height {
 			let params = json!([Some(height), None::<Option<String>>, None::<Option<String>>]);
 
-			let response = self.process_request::<serde_json::Value>("get_block", &params)?;
+			let response = self.process_request::<serde_json::Value>("get_block", &params, None)?;
 			let block = deserialize_block_printable_with_context(self.context_id, response)?;
 			result_blocks.push(block);
 		}
@@ -569,9 +605,72 @@ mod tests {
 	}
 
 	#[test]
+	fn callback_version_lookup_propagates_errors() {
+		let name = "callback_version_lookup_errors";
+		let mut client = CallbackNodeClient::new(0, name.into());
+		assert!(
+			matches!(client.get_version_info(), Err(Error::ClientCallback(message))
+			if message.contains("is not registered"))
+		);
+
+		for (wire, valid) in [
+			(
+				r#"{"jsonrpc":"2.0","id":0,"result":{"Ok":{"node_version":"7.0.0","block_header_version":3}}}"#,
+				true,
+			),
+			(
+				r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"version lookup denied"}}"#,
+				false,
+			),
+			(
+				r#"{"jsonrpc":"2.0","id":0,"result":{"Ok":{"node_version":"7.0.0"}}}"#,
+				false,
+			),
+			(
+				r#"{"jsonrpc":"2.0","id":1,"result":{"Ok":{"node_version":"7.0.0","block_header_version":3}}}"#,
+				false,
+			),
+			("malformed JSON", false),
+		] {
+			let response = CString::new(wire).unwrap();
+			assert!(
+				LIB_CALLBACKS
+					.write()
+					.insert(
+						name.into(),
+						(context_response_callback, response.as_ptr().addr()),
+					)
+					.is_none()
+			);
+			let mut client = CallbackNodeClient::new(0, name.into());
+			let result = client.get_version_info();
+			assert!(LIB_CALLBACKS.write().remove(name).is_some());
+			if valid {
+				let version = result.unwrap();
+				assert_eq!(version.node_version, "7.0.0");
+				assert_eq!(version.block_header_version, 3);
+				assert_eq!(version.verified, Some(true));
+			} else {
+				assert!(
+					matches!(&result, Err(Error::ClientCallback(_))),
+					"{result:?}"
+				);
+				if wire.contains("version lookup denied") {
+					assert!(
+						result
+							.unwrap_err()
+							.to_string()
+							.contains("version lookup denied")
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn callback_preflight_serialization_failure_returns_error() {
 		use mwc_wallet_libwallet::transaction_preflight::{
-			MempoolAcceptRequest, PreflightKernel, PreflightTransaction, check_request,
+			MempoolAcceptRequest, PreflightKernel, PreflightTransaction,
 		};
 		use mwc_wallet_util::mwc_core::core::{FeeFields, KernelFeatures};
 
@@ -591,7 +690,7 @@ mod tests {
 			allow_future_height: false,
 		});
 
-		let error = check_request(&client, &request).unwrap_err();
+		let error = client.test_mempool_accept(&request).unwrap_err();
 		assert!(matches!(error, Error::Format(message) if message.contains("fee is zero")));
 	}
 
@@ -759,7 +858,7 @@ mod tests {
 		let client = CallbackNodeClient::new(0, callback_name.to_string());
 		let request_client = client.clone();
 		let request = thread::spawn(move || {
-			request_client.process_request::<()>("push_transaction", &serde_json::Value::Null)
+			request_client.process_request::<()>("push_transaction", &serde_json::Value::Null, None)
 		});
 
 		let barriers = CALLBACK_BARRIERS.get().expect("test barriers initialized");
@@ -771,11 +870,213 @@ mod tests {
 
 		assert!(LIB_CALLBACKS.write().remove(callback_name).is_some());
 		let error = client
-			.process_request::<()>("push_transaction", &serde_json::Value::Null)
+			.process_request::<()>("push_transaction", &serde_json::Value::Null, None)
 			.unwrap_err();
 		assert!(matches!(
 			error,
 			Error::ClientCallback(message) if message.contains("is not registered")
 		));
+	}
+	fn preflight_test_transaction(context_id: u32) -> Transaction {
+		use mwc_wallet_util::mwc_core::{
+			core::{FeeFields, KernelFeatures},
+			libtx::{ProofBuilder, build},
+		};
+		use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+		use mwc_wallet_util::mwc_keychain::{ExtKeychain, Keychain};
+		mwc_wallet_util::mwc_core::global::set_local_chain_type(
+			mwc_wallet_util::mwc_core::global::ChainTypes::AutomatedTesting,
+		);
+		mwc_wallet_util::mwc_core::global::set_local_nrd_enabled(false);
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let keys = ExtKeychain::from_seed(&secp, &[19; 32], false).unwrap();
+		let input = ExtKeychain::derive_key_id(3, 1, 0, 0, 0).unwrap();
+		let output = ExtKeychain::derive_key_id(3, 2, 0, 0, 0).unwrap();
+		let proof = ProofBuilder::new(&secp, &keys).unwrap();
+		build::transaction(
+			context_id,
+			&mut secp,
+			KernelFeatures::Plain {
+				fee: FeeFields::new(2).unwrap(),
+			},
+			&[
+				build::feature_input(
+					10,
+					mwc_wallet_util::mwc_core::core::OutputFeatures::Plain,
+					input,
+				),
+				build::height_tagged_output(8, output, 1),
+			],
+			&keys,
+			&proof,
+		)
+		.unwrap()
+	}
+
+	struct BindingHost {
+		mode: u8,
+		generation: std::sync::atomic::AtomicU64,
+		preflights: std::sync::atomic::AtomicUsize,
+		published: std::sync::atomic::AtomicUsize,
+		responses: Mutex<Vec<CString>>,
+	}
+
+	extern "C" fn binding_callback(
+		context: *mut std::ffi::c_void,
+		message: *const libc::c_char,
+	) -> *const libc::c_char {
+		// Test registration owns this host until the synchronous request returns.
+		let host = unsafe { &*context.cast::<BindingHost>() };
+		let message = unsafe { CStr::from_ptr(message) }.to_str().unwrap();
+		let envelope: serde_json::Value = serde_json::from_str(message).unwrap();
+		assert_eq!(envelope["wallet_node_protocol"], 1);
+		let request: serde_json::Value =
+			serde_json::from_str(envelope["request"].as_str().unwrap()).unwrap();
+		let result = match request["method"].as_str().unwrap() {
+			"wallet_get_node_connection" => {
+				if host.mode == 4 {
+					json!({"Err": "route unavailable"})
+				} else {
+					json!({"Ok": {"node_index": 1,
+						"generation": host.generation.load(Ordering::SeqCst).to_string()}})
+				}
+			}
+			"testmempoolaccept" => {
+				use mwc_wallet_libwallet::transaction_preflight::{
+					MempoolAcceptRequest, MempoolAcceptResponse,
+				};
+				let description: MempoolAcceptRequest =
+					serde_json::from_value(request["params"][0].clone()).unwrap();
+				assert!(
+					request["params"][0]["transactions"][0]["kernels"][0]
+						.get("excess_sig")
+						.is_none()
+				);
+				host.preflights.fetch_add(1, Ordering::SeqCst);
+				let mut response = MempoolAcceptResponse::new(
+					&description,
+					mwc_wallet_util::mwc_core::core::hash::Hash::default(),
+					10,
+				);
+				response.transactions[0].balance_checked = true;
+				if host.mode == 1 {
+					response.reject("input_missing", "input is spent".into());
+				}
+				if host.mode == 2 {
+					host.generation.fetch_add(1, Ordering::SeqCst);
+				}
+				json!({"Ok": response})
+			}
+			"push_transaction" => {
+				// Simulate selection changing after Rust's final check but before
+				// the host forwards the signed request. Mode 5 switches A -> B -> A.
+				if host.mode == 3 {
+					host.generation.fetch_add(1, Ordering::SeqCst);
+				}
+				if host.mode == 5 {
+					host.generation.fetch_add(2, Ordering::SeqCst);
+				}
+				let expected = json!({"node_index": 1,
+					"generation": host.generation.load(Ordering::SeqCst).to_string()});
+				if envelope["expected_connection"] != expected {
+					json!({"Err": "Node changed; retry transaction preflight"})
+				} else {
+					host.published.fetch_add(1, Ordering::SeqCst);
+					assert_eq!(request["params"][1], true);
+					json!({"Ok": null})
+				}
+			}
+			method => panic!("unexpected callback method {method}"),
+		};
+		let response =
+			CString::new(json!({"jsonrpc":"2.0", "id":request["id"], "result":result}).to_string())
+				.unwrap();
+		let pointer = response.as_ptr();
+		host.responses.lock().push(response);
+		pointer
+	}
+
+	#[test]
+	fn callback_preflight_binds_publication_and_propagates_selection_failures() {
+		let transaction = preflight_test_transaction(0);
+		for mode in 0..=5 {
+			let name = format!("callback_submission_binding_{mode}");
+			let host = Box::new(BindingHost {
+				mode,
+				generation: std::sync::atomic::AtomicU64::new(41),
+				preflights: std::sync::atomic::AtomicUsize::new(0),
+				published: std::sync::atomic::AtomicUsize::new(0),
+				responses: Mutex::new(Vec::new()),
+			});
+			assert!(
+				LIB_CALLBACKS
+					.write()
+					.insert(
+						name.clone(),
+						(binding_callback, (&*host as *const BindingHost).addr())
+					)
+					.is_none()
+			);
+			let client = CallbackNodeClient::new(0, name.clone());
+			if mode == 0 {
+				let previous = client.get_node_connection_id().unwrap();
+				host.generation.fetch_add(1, Ordering::SeqCst);
+				let current = client.clone().get_node_connection_id().unwrap();
+				assert_eq!(current.generation, previous.generation + 1);
+				assert_eq!(client.get_node_index().unwrap(), current.node_index);
+			}
+			let result = mwc_wallet_libwallet::owner::post_tx(0, &client, &transaction, true);
+			assert!(LIB_CALLBACKS.write().remove(&name).is_some());
+			assert_eq!(result.is_ok(), mode == 0, "mode {mode}: {result:?}");
+			assert_eq!(
+				host.published.load(Ordering::SeqCst),
+				usize::from(mode == 0)
+			);
+			assert_eq!(
+				host.preflights.load(Ordering::SeqCst),
+				usize::from(mode != 4)
+			);
+		}
+	}
+
+	#[test]
+	fn callback_connection_snapshot_validates_types_and_response_id() {
+		let name = "callback_connection_snapshot_types";
+		for (generation, index, id, valid) in [
+			(json!("18446744073709551615"), json!(1), json!(0), true),
+			(json!("-1"), json!(1), json!(0), false),
+			(json!("01"), json!(1), json!(0), false),
+			(json!("18446744073709551616"), json!(1), json!(0), false),
+			(json!(1), json!(1), json!(0), false),
+			(json!("1"), json!(-1), json!(0), false),
+			(json!("1"), json!(256), json!(0), false),
+			(json!("1"), json!(1), json!(7), false),
+		] {
+			let response = CString::new(
+				json!({"jsonrpc":"2.0", "id":id,
+				"result":{"Ok":{"node_index":index, "generation":generation}}})
+				.to_string(),
+			)
+			.unwrap();
+			assert!(
+				LIB_CALLBACKS
+					.write()
+					.insert(
+						name.into(),
+						(context_response_callback, response.as_ptr().addr())
+					)
+					.is_none()
+			);
+			let client = CallbackNodeClient::new(0, name.into());
+			let result = client.get_node_connection_id();
+			assert!(LIB_CALLBACKS.write().remove(name).is_some());
+			assert_eq!(result.is_ok(), valid, "{result:?}");
+			if valid {
+				assert_eq!(result.unwrap().generation, u64::MAX);
+			}
+			// A prior success must never mask the loss of the host callback.
+			assert!(client.clone().get_node_connection_id().is_err());
+			assert!(client.get_node_index().is_err());
+		}
 	}
 }

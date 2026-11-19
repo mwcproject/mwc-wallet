@@ -22,15 +22,19 @@ pub struct PreflightReceipt {
 
 impl PreflightReceipt {
 	/// Check again at the transport boundary, before serializing a network request.
-	pub fn check<C: NodeClient>(self, client: &C, tx: &Transaction) -> Result<(), Error> {
-		if self.connection != client.get_node_connection_id()
+	pub fn check<C: NodeClient>(
+		self,
+		client: &C,
+		tx: &Transaction,
+	) -> Result<NodeConnectionId, Error> {
+		if self.connection != client.get_node_connection_id()?
 			|| self.transaction != serde_json::to_vec(tx).map_err(|e| Error::Node(e.to_string()))?
 		{
 			return Err(Error::Node(
 				"Transaction or node changed after preflight; retry validation".into(),
 			));
 		}
-		Ok(())
+		Ok(self.connection)
 	}
 }
 
@@ -113,9 +117,9 @@ pub(crate) fn prepare_transaction_with_related<C: NodeClient>(
 		context_id, tx, true,
 	)?);
 	request.transactions.extend_from_slice(related);
-	let connection = client.get_node_connection_id();
+	let connection = client.get_node_connection_id()?;
 	check_request(client, &request)?;
-	if connection != client.get_node_connection_id() {
+	if connection != client.get_node_connection_id()? {
 		return Err(Error::Node(
 			"Node changed during transaction preflight".into(),
 		));
@@ -131,9 +135,9 @@ pub fn check_request<C: NodeClient>(
 	client: &C,
 	request: &MempoolAcceptRequest,
 ) -> Result<MempoolAcceptResponse, Error> {
-	let connection = client.get_node_connection_id();
+	let connection = client.get_node_connection_id()?;
 	let response = client.test_mempool_accept(request)?;
-	if client.get_node_connection_id() != connection {
+	if client.get_node_connection_id()? != connection {
 		return Err(Error::Node(
 			"Node changed during transaction preflight".into(),
 		));

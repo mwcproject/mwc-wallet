@@ -33,6 +33,23 @@ process_mwc_node_request (
  *  Process mwc-wallet related call.
  *  Input: json stirng param
  *  return: json string as a result. Call free_wallet_lib_string to release the memory
+ *
+ *  Wallet node-client messages use this local protocol (update both sides together):
+ *  {"wallet_node_protocol":1,"request":"<original JSON-RPC request>",
+ *  "expected_connection":null | {"node_index":0,"generation":"1"}}
+ *  `request` is a JSON string so the host can forward its contents unchanged,
+ *  without converting integer parameters. Only that string reaches the node.
+ *  Reply with normal JSON-RPC 2.0, echoing the request id; successful results
+ *  have {"result":{"Ok":value}} and errors use the JSON-RPC `error` field.
+ *
+ *  Handle `wallet_get_node_connection` locally: return the selected node_index
+ *  (0..255) and generation (canonical decimal u64 string). Increment generation
+ *  on every route or node-instance change, including A -> B -> A. Never reuse
+ *  a generation after exhaustion. Return an error if no node can be selected.
+ *  For `push_transaction`, require expected_connection to match the selected
+ *  route, holding the route mutex continuously through the comparison and send.
+ *  Reject a missing or stale binding before network I/O; Rust must run preflight
+ *  again. Do not automatically fail over while forwarding a bound submission.
  */
 char *
 process_mwc_wallet_request (
@@ -55,8 +72,8 @@ process_mwc_wallet_request (
  *  until the callback returns so unregister can wait for in-flight users of
  *  `ctx`.
  *
- *  Note, Callback will get temporary string pointer, C code can't store it.
- *  Notification callbacks may return NULL. Wallet node-client callbacks must
+ *  Note, Callback will get temporary string pointer, C code cannot store it.
+ *  Notification callbacks may return null. Wallet node-client callbacks must
  *  synchronously return a valid JSON response C string; Rust copies it before
  *  the callback frame is released.
  */
