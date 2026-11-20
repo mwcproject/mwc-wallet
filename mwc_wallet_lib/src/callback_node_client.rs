@@ -19,6 +19,7 @@ use mwc_wallet_impls::json_rpc::Response;
 use mwc_wallet_impls::node_clients::resp_types::{GetTipResp, GetVersionResp};
 use mwc_wallet_impls::node_clients::{is_kernel_not_found_error, validate_located_kernel_response};
 use mwc_wallet_libwallet::slate_versions::v3::transaction_to_legacy_json;
+use mwc_wallet_libwallet::types::bounded_escape_for_display;
 use mwc_wallet_libwallet::{
 	Error, HeaderInfo, NodeClient, NodeConnectionId, NodeHeaderLink, NodeOutputDetails,
 	NodeVersionInfo,
@@ -138,7 +139,7 @@ impl CallbackNodeClient {
 		match node_resp.into_result(&request_id) {
 			Ok(r) => Ok(r),
 			Err(e) => {
-				// error message is likely what user want to see...
+				// Callers need the full RPC error for diagnosis. Display limits belong in the UI.
 				let report = format!("{}", e);
 				info!(
 					"Get node client error response for {}. Error: {}",
@@ -190,10 +191,14 @@ impl CallbackNodeClient {
 				.to_string()
 		};
 
-		let node_resp = serde_json::from_str(str_response.as_str()).map_err(|e| {
+		let node_resp = serde_json::from_str(&str_response).map_err(|e| {
+			// A serde type error can quote the remote value in its Display output.
+			let excerpt = bounded_escape_for_display(&str_response, 128);
 			Error::ClientCallback(format!(
-				"Unable to parse node response: {}, {}",
-				str_response, e
+				"Unable to parse node response ({:?} at line {}, column {}): {excerpt}",
+				e.classify(),
+				e.line(),
+				e.column()
 			))
 		})?;
 
@@ -552,6 +557,35 @@ mod tests {
 		_message: *const libc::c_char,
 	) -> *const libc::c_char {
 		context.cast::<libc::c_char>().cast_const()
+	}
+
+	#[test]
+	fn malformed_reply_diagnostic_is_bounded_and_single_line() {
+		let name = "malformed_reply_diagnostic";
+		for body in [
+			format!("unavailable\n{}", "é".repeat(2048)),
+			json!({"id": 0, "error": "é".repeat(2048)}).to_string(),
+		] {
+			let response = CString::new(body).unwrap();
+			assert!(
+				LIB_CALLBACKS
+					.write()
+					.insert(
+						name.into(),
+						(context_response_callback, response.as_ptr().addr(),)
+					)
+					.is_none()
+			);
+			let result = CallbackNodeClient::new(0, name.into()).get_chain_tip();
+			assert!(LIB_CALLBACKS.write().remove(name).is_some());
+			let Err(Error::ClientCallback(message)) = result else {
+				panic!("expected invalid node response");
+			};
+			assert!(message.contains("line 1, column"));
+			assert!(message.ends_with("...[truncated]"));
+			assert!(!message.chars().any(char::is_control));
+			assert!(message.len() < 1024);
+		}
 	}
 
 	fn get_kernel_with_callback_response(

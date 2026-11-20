@@ -1425,6 +1425,17 @@ pub struct WalletInfo {
 	pub amount_reverted: u64,
 }
 
+/// One named account and its locally recorded balance.
+#[derive(Serialize)]
+#[serde(crate = "serde")]
+pub struct AccountBalance {
+	/// Label and parent path used for the balance lookup.
+	#[serde(flatten)]
+	pub account: AcctPathMapping,
+	/// Balances in atomic units, using the same wire format as single-account info.
+	pub info: WalletInfo,
+}
+
 /// Types of transactions that can be contained within a TXLog entry
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq)]
 #[serde(crate = "serde")]

@@ -868,6 +868,28 @@ fn process_request(input: String) -> Result<Value, String> {
 			finalize(context_id, slatepack, fluff, nopost)?;
 			json!({})
 		}
+		"account_balances" => {
+			let context_id: u32 = get_param(&params, "context_id")?;
+			let confirmations: u64 = get_param(&params, "confirmations")?;
+			let manually_locked_outputs: Vec<String> =
+				get_param(&params, "manually_locked_outputs")?;
+			let balances = {
+				let wallet = get_wallet_instance(context_id)?;
+				wallet_lock!(wallet, w);
+				updater::retrieve_account_balances(
+					&mut **w,
+					&secp,
+					None,
+					confirmations,
+					manually_locked_outputs,
+				)
+				.map_err(|e| format!("Unable to retrieve wallet balances, {}", e))?
+			};
+			let mut result = json!({});
+			result["accounts"] = serde_json::to_value(balances)
+				.map_err(|e| format!("Unable to serialize wallet balances, {}", e))?;
+			result
+		}
 		"info" => {
 			let context_id: u32 = get_param(&params, "context_id")?;
 			let confirmations: u64 = get_param(&params, "confirmations")?;

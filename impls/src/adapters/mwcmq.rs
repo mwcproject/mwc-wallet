@@ -1673,17 +1673,18 @@ fn parse_mqs_listener_reply(response: &str) -> Result<MqsListenerReply, String> 
 			.ok_or_else(|| "mwcmqs listener response is missing its message count".to_string())?
 			.parse::<usize>()
 			.map_err(|_| "mwcmqs listener returned an invalid message count".to_string())?;
-		let message_lines: Vec<&str> = lines.collect();
-		if message_lines.len() != expected_messages {
-			return Err(format!(
-				"mwcmqs listener declared {} messages but returned {}",
-				expected_messages,
-				message_lines.len()
-			));
-		}
-
-		let mut messages = Vec::with_capacity(expected_messages);
-		for line in message_lines {
+		let mut messages = Vec::new();
+		let mut close_new_login = false;
+		for received in 0..expected_messages {
+			let line = lines.next().ok_or_else(|| {
+				format!(
+					"mwcmqs listener declared {expected_messages} messages but returned {received}"
+				)
+			})?;
+			// A close record ends processing, but the batch count still applies.
+			if close_new_login {
+				continue;
+			}
 			let record = line
 				.strip_prefix("message[")
 				.ok_or_else(|| "mwcmqs listener returned an invalid message wrapper".to_string())?;
@@ -1712,13 +1713,18 @@ fn parse_mqs_listener_reply(response: &str) -> Result<MqsListenerReply, String> 
 						body: message.to_string(),
 					});
 				}
-				MqsListenerRecord::CloseNewLogin => {
-					return Ok(MqsListenerReply::CloseNewLogin);
-				}
+				MqsListenerRecord::CloseNewLogin => close_new_login = true,
 			}
 		}
+		if lines.next().is_some() {
+			return Err(format!(
+				"mwcmqs listener returned more than the declared {expected_messages} messages"
+			));
+		}
 
-		return if messages.is_empty() {
+		return if close_new_login {
+			Ok(MqsListenerReply::CloseNewLogin)
+		} else if messages.is_empty() {
 			Ok(MqsListenerReply::Ready)
 		} else {
 			Ok(MqsListenerReply::Messages { messages })
@@ -1741,6 +1747,12 @@ fn parse_mqs_listener_reply(response: &str) -> Result<MqsListenerReply, String> 
 		}),
 		MqsListenerRecord::CloseNewLogin => Ok(MqsListenerReply::CloseNewLogin),
 	}
+}
+
+fn mqs_message_fields(text: &str) -> Option<[&str; 3]> {
+	let mut fields = text.splitn(4, '&');
+	let message_fields = [fields.next()?, fields.next()?, fields.next()?];
+	fields.next().is_none().then_some(message_fields)
 }
 
 impl MWCMQSBroker {
@@ -2059,14 +2071,10 @@ impl MWCMQSBroker {
 			self.do_log_error("Rejecting empty MWCMQS message".to_string());
 			return Ok(MqsMessageDisposition::Rejected);
 		};
-		let fields: Vec<&str> = fields_text.split('&').collect();
-		if fields.len() != 3 {
-			self.do_log_error(format!(
-				"Rejecting malformed MWCMQS message with {} fields",
-				fields.len()
-			));
+		let Some(fields) = mqs_message_fields(fields_text) else {
+			self.do_log_error("Rejecting MWCMQS message with an invalid field count".to_string());
 			return Ok(MqsMessageDisposition::Rejected);
-		}
+		};
 
 		let from = fields
 			.iter()
@@ -2783,6 +2791,10 @@ mod tests {
 	#[test]
 	fn listener_reply_parser_accepts_expected_protocol_responses() {
 		assert_eq!(
+			parse_mqs_listener_reply("messagelist: 0"),
+			Ok(MqsListenerReply::Ready)
+		);
+		assert_eq!(
 			parse_mqs_listener_reply("message: mapmessage=nil"),
 			Ok(MqsListenerReply::Ready)
 		);
@@ -2837,6 +2849,23 @@ mod tests {
 			parse_mqs_listener_reply(&batch),
 			Ok(MqsListenerReply::CloseNewLogin)
 		);
+		let ready = "message[14]: mapmessage=nil";
+		let close_then_ready = format!("message[{}]: {close}\n{ready}", close.len());
+		assert_eq!(
+			parse_mqs_listener_reply(&format!("messagelist: 2\n{close_then_ready}")),
+			Ok(MqsListenerReply::CloseNewLogin)
+		);
+		assert!(parse_mqs_listener_reply(&format!("messagelist: 1\n{close_then_ready}")).is_err());
+	}
+
+	#[test]
+	fn mqs_message_fields_requires_exactly_three_fields() {
+		assert_eq!(
+			mqs_message_fields("signature=s&from=a&mapmessage=v"),
+			Some(["signature=s", "from=a", "mapmessage=v"])
+		);
+		assert_eq!(mqs_message_fields("from=a&signature=s"), None);
+		assert_eq!(mqs_message_fields("from=a&signature=s&mapmessage=v&"), None);
 	}
 
 	#[test]

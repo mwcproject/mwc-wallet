@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 use crate::error::Error;
 use crate::internal::keys;
 use crate::types::{
-	NodeClient, OutputData, OutputStatus, TxLogEntry, TxLogEntryType, WalletBackend, WalletInfo,
-	WalletOutputBatch,
+	AccountBalance, NodeClient, OutputData, OutputStatus, TxLogEntry, TxLogEntryType,
+	WalletBackend, WalletInfo, WalletOutputBatch,
 };
 use crate::{
 	BlockFees, CbData, OutputCommitMapping, RetrieveTxQueryArgs, RetrieveTxQuerySortField,
@@ -794,8 +794,137 @@ where
 	}
 }
 
-/// Retrieve summary info about the wallet
-/// caller should refresh first if desired
+#[derive(Default)]
+struct AccountTotals {
+	unspent: u64,
+	immature: u64,
+	awaiting_finalization: u64,
+	unconfirmed: u64,
+	locked: u64,
+	reverted: u64,
+}
+
+impl AccountTotals {
+	fn wallet_info(&self, height: u64, confirmations: u64) -> Result<WalletInfo, Error> {
+		let total = self.unspent.checked_add(self.unconfirmed)
+			.and_then(|sum| sum.checked_add(self.immature))
+			.ok_or_else(|| Error::DataOverflow(format!(
+				"updater::retrieve_info, available wallet balance overflow, unspent_total={} unconfirmed_total={} immature_total={}",
+				self.unspent, self.unconfirmed, self.immature
+			)))?;
+		Ok(WalletInfo {
+			last_confirmed_height: height,
+			minimum_confirmations: confirmations,
+			total,
+			amount_awaiting_finalization: self.awaiting_finalization,
+			amount_awaiting_confirmation: self.unconfirmed,
+			amount_immature: self.immature,
+			amount_locked: self.locked,
+			amount_currently_spendable: self.unspent,
+			amount_reverted: self.reverted,
+		})
+	}
+
+	fn add_output(
+		&mut self,
+		out: &OutputData,
+		height: u64,
+		confirmations: u64,
+		cancelled: &HashSet<(Identifier, u32)>,
+		manually_locked: &HashSet<String>,
+		derive_commit: impl FnOnce(&OutputData) -> Result<String, Error>,
+	) -> Result<(), Error> {
+		let (amount, category) = match out.status {
+			OutputStatus::Unspent if out.is_coinbase && out.lock_height > height => {
+				(&mut self.immature, "immature")
+			}
+			OutputStatus::Unspent if out.num_confirmations(height) < confirmations => {
+				(&mut self.unconfirmed, "unconfirmed")
+			}
+			OutputStatus::Unspent => {
+				if is_output_manually_locked(out, manually_locked, derive_commit)? {
+					(&mut self.locked, "locked")
+				} else {
+					(&mut self.unspent, "unspent")
+				}
+			}
+			OutputStatus::Unconfirmed => {
+				if out.is_coinbase
+					|| out
+						.tx_log_entry
+						.is_some_and(|id| cancelled.contains(&(out.root_key_id.clone(), id)))
+				{
+					return Ok(());
+				}
+				if confirmations == 0 {
+					(&mut self.unconfirmed, "unconfirmed")
+				} else {
+					(&mut self.awaiting_finalization, "awaiting-finalization")
+				}
+			}
+			OutputStatus::Locked => (&mut self.locked, "locked"),
+			OutputStatus::Reverted => (&mut self.reverted, "reverted"),
+			OutputStatus::Spent => return Ok(()),
+		};
+		*amount = amount.checked_add(out.value).ok_or_else(|| {
+			Error::DataOverflow(format!(
+				"updater::retrieve_info, {} wallet balance overflow for account {}, accumulated={} output_value={}",
+				category, out.root_key_id, amount, out.value
+			))
+		})?;
+		Ok(())
+	}
+}
+
+fn read_balance_totals<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
+	secp: &Secp256k1,
+	keychain_mask: Option<&SecretKey>,
+	include: impl Fn(&Identifier) -> bool,
+	minimum_confirmations: u64,
+	manually_locked_outputs: Vec<String>,
+) -> Result<(u64, HashMap<Identifier, AccountTotals>), Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	let height = wallet.last_confirmed_height()?;
+	if mwc_wallet_util::mwc_util::is_console_output_enabled() {
+		println!("updater: the current_height is {}", height);
+	}
+
+	// Transaction IDs are allocated independently under each account path.
+	let cancelled = wallet
+		.tx_log_iter()?
+		.filter(|tx| tx.is_cancelled() && include(&tx.parent_key_id))
+		.map(|tx| (tx.parent_key_id, tx.id))
+		.collect();
+	let manually_locked = manually_locked_outputs.into_iter().collect();
+	let mut totals = HashMap::new();
+	for out in wallet.iter()? {
+		if include(&out.root_key_id) {
+			totals
+				.entry(out.root_key_id.clone())
+				.or_insert_with(AccountTotals::default)
+				.add_output(
+					&out,
+					height,
+					minimum_confirmations,
+					&cancelled,
+					&manually_locked,
+					|out| {
+						Ok(wallet
+							.calc_commit(secp, keychain_mask, out.value, &out.key_id)?
+							.to_hex())
+					},
+				)?;
+		}
+	}
+	Ok((height, totals))
+}
+
+/// Retrieve summary info about one account. The caller can refresh from the node first.
 pub fn retrieve_info<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
 	secp: &Secp256k1,
@@ -809,142 +938,59 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let current_height = wallet.last_confirmed_height()?;
-	if mwc_wallet_util::mwc_util::is_console_output_enabled() {
-		println!("updater: the current_height is {}", current_height);
-	}
-	let outputs = wallet
-		.iter()?
-		.filter(|out| out.root_key_id == *parent_key_id);
-
-	// Key: tx_log id;  Value: true if active, false if cancelled
-	let tx_log_cancellation_status: HashMap<u32, bool> = wallet
-		.tx_log_iter()?
-		.filter(|tx_log| tx_log.parent_key_id == *parent_key_id)
-		.map(|tx_log| (tx_log.id, !tx_log.is_cancelled()))
-		.collect();
-
-	let mut unspent_total: u64 = 0;
-	let mut immature_total: u64 = 0;
-	let mut awaiting_finalization_total: u64 = 0;
-	let mut unconfirmed_total: u64 = 0;
-	let mut locked_total: u64 = 0;
-	let mut reverted_total: u64 = 0;
-
-	let manually_locked_outputs: HashSet<String> = manually_locked_outputs.into_iter().collect();
-
-	for out in outputs {
-		match out.status {
-			OutputStatus::Unspent => {
-				if out.is_coinbase && out.lock_height > current_height {
-					immature_total = immature_total.checked_add(out.value).ok_or_else(|| {
-						Error::DataOverflow(format!(
-							"updater::retrieve_info, immature wallet balance overflow, immature_total={} output_value={}",
-							immature_total, out.value
-						))
-					})?;
-				} else if out.num_confirmations(current_height) < minimum_confirmations {
-					// Treat anything less than minimum confirmations as "unconfirmed".
-					unconfirmed_total =
-						unconfirmed_total.checked_add(out.value).ok_or_else(|| {
-							Error::DataOverflow(format!(
-								"updater::retrieve_info, unconfirmed wallet balance overflow, unconfirmed_total={} output_value={}",
-								unconfirmed_total, out.value
-							))
-						})?;
-				} else {
-					let manually_locked =
-						is_output_manually_locked(&out, &manually_locked_outputs, |out| {
-							Ok(wallet
-								.calc_commit(secp, keychain_mask, out.value, &out.key_id)?
-								.to_hex())
-						})?;
-					if manually_locked {
-						locked_total = locked_total.checked_add(out.value).ok_or_else(|| {
-							Error::DataOverflow(format!(
-								"updater::retrieve_info, locked wallet balance overflow, locked_total={} output_value={}",
-								locked_total, out.value
-							))
-						})?;
-					} else {
-						unspent_total = unspent_total.checked_add(out.value).ok_or_else(|| {
-							Error::DataOverflow(format!(
-								"updater::retrieve_info, unspent wallet balance overflow, unspent_total={} output_value={}",
-								unspent_total, out.value
-							))
-						})?;
-					}
-				}
-			}
-			OutputStatus::Unconfirmed => {
-				// We ignore unconfirmed coinbase outputs completely.
-				if let Some(tx_log_id) = out.tx_log_entry {
-					if !tx_log_cancellation_status.get(&tx_log_id).unwrap_or(&true) {
-						continue;
-					}
-				}
-
-				if !out.is_coinbase {
-					if minimum_confirmations == 0 {
-						unconfirmed_total =
-							unconfirmed_total.checked_add(out.value).ok_or_else(|| {
-								Error::DataOverflow(format!(
-									"updater::retrieve_info, unconfirmed wallet balance overflow, unconfirmed_total={} output_value={}",
-									unconfirmed_total, out.value
-								))
-							})?;
-					} else {
-						awaiting_finalization_total = awaiting_finalization_total
-							.checked_add(out.value)
-							.ok_or_else(|| {
-								Error::DataOverflow(format!(
-									"updater::retrieve_info, awaiting-finalization wallet balance overflow, awaiting_finalization_total={} output_value={}",
-									awaiting_finalization_total, out.value
-								))
-							})?;
-					}
-				}
-			}
-			OutputStatus::Locked => {
-				locked_total = locked_total.checked_add(out.value).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"updater::retrieve_info, locked wallet balance overflow, locked_total={} output_value={}",
-						locked_total, out.value
-					))
-				})?;
-			}
-			OutputStatus::Reverted => {
-				reverted_total = reverted_total.checked_add(out.value).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"updater::retrieve_info, reverted wallet balance overflow, reverted_total={} output_value={}",
-						reverted_total, out.value
-					))
-				})?;
-			}
-			OutputStatus::Spent => {}
-		}
-	}
-
-	let total = unspent_total
-		.checked_add(unconfirmed_total)
-		.and_then(|a| a.checked_add(immature_total))
-		.ok_or_else(|| {
-			Error::DataOverflow(format!(
-				"updater::retrieve_info, available wallet balance overflow, unspent_total={} unconfirmed_total={} immature_total={}",
-				unspent_total, unconfirmed_total, immature_total
-			))
-		})?;
-	Ok(WalletInfo {
-		last_confirmed_height: current_height,
+	let (height, mut totals) = read_balance_totals(
+		wallet,
+		secp,
+		keychain_mask,
+		|path| path == parent_key_id,
 		minimum_confirmations,
-		total,
-		amount_awaiting_finalization: awaiting_finalization_total,
-		amount_awaiting_confirmation: unconfirmed_total,
-		amount_immature: immature_total,
-		amount_locked: locked_total,
-		amount_currently_spendable: unspent_total,
-		amount_reverted: reverted_total,
-	})
+		manually_locked_outputs,
+	)?;
+	totals
+		.remove(parent_key_id)
+		.unwrap_or_default()
+		.wallet_info(height, minimum_confirmations)
+}
+
+/// Scan active transactions and outputs once for all listed accounts. Include empty
+/// accounts and return them in the same path order as list_accounts.
+pub fn retrieve_account_balances<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
+	secp: &Secp256k1,
+	keychain_mask: Option<&SecretKey>,
+	minimum_confirmations: u64,
+	manually_locked_outputs: Vec<String>,
+) -> Result<Vec<AccountBalance>, Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	let mut accounts = keys::accounts(wallet)?;
+	if accounts.is_empty() {
+		return Ok(Vec::new());
+	}
+	accounts.sort_by(|a, b| a.path.cmp(&b.path));
+	let paths: HashSet<_> = accounts.iter().map(|account| &account.path).collect();
+	let (height, totals) = read_balance_totals(
+		wallet,
+		secp,
+		keychain_mask,
+		|path| paths.contains(path),
+		minimum_confirmations,
+		manually_locked_outputs,
+	)?;
+	let empty = AccountTotals::default();
+	accounts
+		.into_iter()
+		.map(|account| {
+			let info = totals
+				.get(&account.path)
+				.unwrap_or(&empty)
+				.wallet_info(height, minimum_confirmations)?;
+			Ok(AccountBalance { account, info })
+		})
+		.collect()
 }
 
 /// Construct an S2C reward at any height. Changing D changes the kernel nonce

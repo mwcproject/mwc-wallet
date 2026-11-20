@@ -2506,6 +2506,165 @@ mod tests {
 	}
 
 	#[test]
+	fn batch_balances_preserve_account_scoped_amounts() -> Result<(), Error> {
+		use OutputStatus::*;
+		use mwc_wallet_libwallet::internal::updater::{retrieve_account_balances, retrieve_info};
+
+		let directory = TestWalletDir::new()?;
+		let mut wallet = test_wallet(&directory)?;
+		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		wallet.set_keychain(
+			&secp,
+			Box::new(ExtKeychain::from_seed(&secp, &[17u8; 32], false)?),
+			false,
+			#[cfg(feature = "test-support")]
+			false,
+		)?;
+		let only_default = retrieve_account_balances(&mut wallet, &secp, None, 2, vec![])?;
+		assert_eq!(only_default.len(), 1);
+		assert_eq!(only_default[0].info.total, 0);
+
+		let output = |account, child, status, value| -> Result<OutputData, Error> {
+			Ok(OutputData {
+				root_key_id: ExtKeychain::derive_key_id(2, account, 0, 0, 0)?,
+				key_id: ExtKeychain::derive_key_id(3, account, 0, child, 0)?,
+				n_child: child,
+				commit: None,
+				mmr_index: None,
+				value,
+				status,
+				height: 10,
+				lock_height: 0,
+				is_coinbase: false,
+				tx_log_entry: None,
+			})
+		};
+		let legacy = output(0, 1, Unspent, 5)?;
+		let lock = wallet
+			.calc_commit(&secp, None, legacy.value, &legacy.key_id)?
+			.to_hex();
+		{
+			let mut batch = wallet.batch_no_mask()?;
+			batch.save_last_confirmed_height(20)?;
+			for index in 1..30 {
+				batch.save_acct_path(AcctPathMapping {
+					label: format!("account-{}", 30 - index),
+					path: ExtKeychain::derive_key_id(2, index, 0, 0, 0)?,
+				})?;
+			}
+			for (index, kind) in [
+				(0, TxLogEntryType::TxReceivedCancelled),
+				(1, TxLogEntryType::TxReceived),
+			] {
+				let path = ExtKeychain::derive_key_id(2, index, 0, 0, 0)?;
+				batch.save_tx_log_entry(TxLogEntry::new(path.clone(), kind, 4), &path)?;
+			}
+			for out in [
+				legacy,
+				output(0, 2, Unspent, 13)?,
+				output(0, 3, Locked, 7)?,
+				OutputData {
+					is_coinbase: true,
+					lock_height: 25,
+					..output(0, 4, Unspent, 11)?
+				},
+				OutputData {
+					height: 20,
+					..output(0, 5, Unspent, 17)?
+				},
+				output(0, 6, Reverted, 19)?,
+				OutputData {
+					tx_log_entry: Some(4),
+					..output(0, 7, Unconfirmed, 23)?
+				},
+				output(0, 8, Spent, 29)?,
+				OutputData {
+					is_coinbase: true,
+					..output(0, 9, Unconfirmed, 31)?
+				},
+				OutputData {
+					tx_log_entry: Some(4),
+					..output(1, 1, Unconfirmed, 37)?
+				},
+				output(1, 2, Unconfirmed, 41)?,
+			] {
+				batch.save(out)?;
+			}
+			batch.commit()?;
+		}
+
+		for confirmations in [0, 2] {
+			let locks = vec![lock.clone()];
+			let rows =
+				retrieve_account_balances(&mut wallet, &secp, None, confirmations, locks.clone())?;
+			assert_eq!(rows.len(), 30);
+			assert!(
+				rows.windows(2)
+					.all(|pair| pair[0].account.path < pair[1].account.path)
+			);
+			for row in &rows {
+				assert_eq!(
+					row.info,
+					retrieve_info(
+						&mut wallet,
+						&secp,
+						None,
+						&row.account.path,
+						confirmations,
+						locks.clone()
+					)?
+				);
+				assert_eq!(row.info.last_confirmed_height, 20);
+				assert_eq!(row.info.minimum_confirmations, confirmations);
+			}
+			let first = &rows[0].info;
+			let second = &rows[1].info;
+			assert_eq!(rows[0].account.label, "default");
+			assert_eq!(rows[1].account.label, "account-29");
+			assert_eq!(first.total, 41);
+			assert_eq!(first.amount_locked, 12);
+			assert_eq!(first.amount_reverted, 19);
+			assert_eq!(first.amount_immature, 11);
+			assert_eq!(first.amount_awaiting_finalization, 0);
+			if confirmations == 0 {
+				assert_eq!(
+					(
+						first.amount_currently_spendable,
+						first.amount_awaiting_confirmation
+					),
+					(30, 0)
+				);
+				assert_eq!(
+					(
+						second.total,
+						second.amount_awaiting_confirmation,
+						second.amount_awaiting_finalization
+					),
+					(78, 78, 0)
+				);
+			} else {
+				assert_eq!(
+					(
+						first.amount_currently_spendable,
+						first.amount_awaiting_confirmation
+					),
+					(13, 17)
+				);
+				assert_eq!(
+					(
+						second.total,
+						second.amount_awaiting_confirmation,
+						second.amount_awaiting_finalization
+					),
+					(0, 0, 78)
+				);
+			}
+			assert!(rows[2..].iter().all(|row| row.info.total == 0));
+		}
+		Ok(())
+	}
+
+	#[test]
 	fn confirmed_height_is_wallet_global_and_ignores_legacy_account_records() -> Result<(), Error> {
 		let directory = TestWalletDir::new()?;
 		let mut wallet = test_wallet(&directory)?;
