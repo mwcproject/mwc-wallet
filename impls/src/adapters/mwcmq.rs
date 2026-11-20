@@ -1562,30 +1562,24 @@ fn parse_mqs_sender_response(status: reqwest::StatusCode, response: &str) -> Res
 	// The response body comes from a remote MQS endpoint. Escape control
 	// characters so a malicious or compromised server cannot inject terminal
 	// escape sequences or forged log lines through the displayed error.
-	let response = &escape_for_display(response);
 	if !status.is_success() {
 		return Err(Error::MqsInvalidRespose(
 			"mwcmqs".to_string(),
-			format!("HTTP status {}: {}", status, response),
+			format!("HTTP status {}: {}", status, escape_for_display(response)),
 		));
 	}
 
+	let invalid_response =
+		|| Error::MqsInvalidRespose("mwcmqs".to_string(), escape_for_display(response));
 	let mut fields = response.split_whitespace();
-	let status_token = fields
-		.next()
-		.ok_or_else(|| Error::MqsInvalidRespose("mwcmqs".to_string(), response.to_string()))?;
-	let last_seen = fields
-		.next()
-		.ok_or_else(|| Error::MqsInvalidRespose("mwcmqs".to_string(), response.to_string()))?;
-	if fields.next().is_some() || status_token != "lastSeen:" {
-		return Err(Error::MqsInvalidRespose(
-			"mwcmqs".to_string(),
-			response.to_string(),
-		));
+	if fields.next() != Some("lastSeen:") {
+		return Err(invalid_response());
 	}
-	last_seen
-		.parse::<u64>()
-		.map_err(|_| Error::MqsInvalidRespose("mwcmqs".to_string(), response.to_string()))
+	let last_seen = fields.next().ok_or_else(invalid_response)?;
+	if fields.next().is_some() {
+		return Err(invalid_response());
+	}
+	last_seen.parse::<u64>().map_err(|_| invalid_response())
 }
 
 fn parse_mqs_listener_record(record: &str) -> Result<MqsListenerRecord<'_>, String> {
@@ -2837,6 +2831,12 @@ mod tests {
 
 	#[test]
 	fn sender_response_requires_success_status_and_exact_last_seen_grammar() {
+		for response in ["lastSeen: 0\n", "lastSeen: 0\r\n"] {
+			assert_eq!(
+				parse_mqs_sender_response(reqwest::StatusCode::OK, response).unwrap(),
+				0
+			);
+		}
 		assert_eq!(
 			parse_mqs_sender_response(reqwest::StatusCode::OK, "lastSeen: 0").unwrap(),
 			0
