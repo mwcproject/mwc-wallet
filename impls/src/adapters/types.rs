@@ -159,6 +159,14 @@ pub trait SubscriptionHandler: Send + Sync {
 	fn on_close(&self, result: CloseReason);
 	fn on_dropped(&self);
 	fn on_reestablished(&self);
+	/// First authenticated rejection for this exact outstanding exchange, if recorded.
+	fn response_rejection(
+		&self,
+		_slate_id: &uuid::Uuid,
+		_waiter_token: &MqsResponseWaiterToken,
+	) -> Option<String> {
+		None
+	}
 	// Process a swap message and return the message to respond. `from` is the
 	// sender identity authenticated while decrypting the MWCMQS envelope.
 	// Ok(None) acknowledges the message without a response (deterministic

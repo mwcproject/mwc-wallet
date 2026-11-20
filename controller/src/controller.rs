@@ -1099,6 +1099,16 @@ struct SlateResponseWaiter {
 	original_slate: Slate,
 	expected_peer_public_key: String,
 	expected_response: SlatePurpose,
+	rejection: Option<String>,
+}
+
+impl SlateResponseWaiter {
+	fn record_rejection(&mut self, peer: Option<&str>, error: &impl std::fmt::Display) {
+		if peer == Some(self.expected_peer_public_key.as_str()) {
+			self.rejection
+				.get_or_insert_with(|| bounded_escape_for_display(&error.to_string(), 512));
+		}
+	}
 }
 
 fn remove_slate_response_waiter_if_current(
@@ -1305,6 +1315,9 @@ where
 		// it before waiter comparison, proof caching, cloning, wallet locking, or
 		// signing. Full validation is inappropriate for a partially signed slate.
 		if let Err(error) = slate.validate_transaction_read(self.context_id) {
+			if let Some(waiter) = self.slate_send_channel.lock().get_mut(&slate.id) {
+				waiter.record_rejection(from.get_public_key(), &error);
+			}
 			self.do_log_warn(format!(
 				"Rejecting slate [{}] with an invalid transaction body: {}",
 				slate.id, error
@@ -1320,7 +1333,7 @@ where
 		// guard in the if-let scrutinee would stay alive for the whole body, and
 		// re-locking this non-reentrant mutex there would deadlock this thread.
 		let mut waiters = self.slate_send_channel.lock();
-		if let Some(waiter) = waiters.get(&slate.id).cloned() {
+		if let Some(waiter) = waiters.get_mut(&slate.id) {
 			let authenticated_peer = match from.get_public_key() {
 				Some(public_key) => public_key,
 				None => {
@@ -1339,7 +1352,8 @@ where
 				));
 				return Ok(MqsMessageDisposition::Rejected);
 			}
-			if let Err(e) = validate_mqs_waiter_response(&waiter, slate) {
+			if let Err(e) = validate_mqs_waiter_response(waiter, slate) {
+				waiter.record_rejection(Some(authenticated_peer), &e);
 				self.do_log_warn(format!(
 					"Ignoring invalid {:?} slate [{}] from expected MQS peer: {}",
 					waiter.expected_response, slate.id, e
@@ -1383,15 +1397,11 @@ where
 				if proof_cached {
 					remove_proof_for_slate(self.context_id, &slate.id);
 				}
-				remove_slate_response_waiter_if_current(
-					&mut waiters,
-					&slate.id,
-					&waiter.registration_token,
-				);
 				self.do_log_warn(format!(
 					"Rejecting {:?} slate [{}] because its local response waiter is closed: {}",
 					waiter.expected_response, slate.id, e
 				));
+				waiters.remove(&slate.id);
 				return Ok(MqsMessageDisposition::Rejected);
 			}
 			return Ok(MqsMessageDisposition::Processed);
@@ -1743,9 +1753,22 @@ where
 				original_slate,
 				expected_peer_public_key,
 				expected_response,
+				rejection: None,
 			},
 		)?;
 		Ok(registration_token)
+	}
+
+	fn response_rejection(
+		&self,
+		slate_id: &uuid::Uuid,
+		registration_token: &MqsResponseWaiterToken,
+	) -> Option<String> {
+		self.slate_send_channel
+			.lock()
+			.get(slate_id)
+			.filter(|waiter| waiter.registration_token == *registration_token)
+			.and_then(|waiter| waiter.rejection.clone())
 	}
 
 	fn reset_notification_channels(
@@ -4532,6 +4555,7 @@ mod owner_v3_helpers_tests {
 				original_slate: original_slate.clone(),
 				expected_peer_public_key: "first-peer".to_string(),
 				expected_response: SlatePurpose::SendResponse,
+				rejection: None,
 			},
 		)
 		.unwrap();
@@ -4546,6 +4570,7 @@ mod owner_v3_helpers_tests {
 				original_slate: original_slate.clone(),
 				expected_peer_public_key: "second-peer".to_string(),
 				expected_response: SlatePurpose::SendResponse,
+				rejection: None,
 			},
 		)
 		.unwrap_err();
@@ -4580,6 +4605,7 @@ mod owner_v3_helpers_tests {
 				original_slate: original_slate.clone(),
 				expected_peer_public_key: "peer".to_string(),
 				expected_response: SlatePurpose::SendResponse,
+				rejection: None,
 			},
 		)
 		.unwrap();
@@ -4602,6 +4628,7 @@ mod owner_v3_helpers_tests {
 				original_slate: original_slate.clone(),
 				expected_peer_public_key: "peer".to_string(),
 				expected_response: SlatePurpose::SendResponse,
+				rejection: None,
 			},
 		)
 		.unwrap();
@@ -4625,6 +4652,30 @@ mod owner_v3_helpers_tests {
 	}
 
 	#[test]
+	fn mqs_waiter_records_only_the_first_rejection_from_the_expected_peer() {
+		let (sender, _receiver) = mpsc::channel();
+		let mut waiter = SlateResponseWaiter {
+			registration_token: mqs_waiter_token(),
+			sender,
+			original_slate: Slate::blank(2, true).unwrap(),
+			expected_peer_public_key: "faucet".into(),
+			expected_response: SlatePurpose::InvoiceResponse,
+			rejection: None,
+		};
+		waiter.record_rejection(None, &"no identity");
+		waiter.record_rejection(Some("another peer"), &"other request");
+		assert!(waiter.rejection.is_none());
+
+		let reason = format!("invalid invoice\n{}", "x".repeat(1024));
+		waiter.record_rejection(Some("faucet"), &reason);
+		waiter.record_rejection(Some("faucet"), &"second rejection");
+		let saved = waiter.rejection.unwrap();
+		assert!(saved.starts_with("invalid invoice"));
+		assert!(saved.ends_with("...[truncated]"));
+		assert!(!saved.contains('\n'));
+	}
+
+	#[test]
 	fn mqs_send_waiter_rejects_a_reflected_initial_slate() {
 		let mut original_slate = Slate::blank(2, true).unwrap();
 		original_slate
@@ -4637,6 +4688,7 @@ mod owner_v3_helpers_tests {
 			original_slate: original_slate.clone(),
 			expected_peer_public_key: "peer".to_string(),
 			expected_response: SlatePurpose::SendResponse,
+			rejection: None,
 		};
 
 		assert!(validate_mqs_waiter_response(&waiter, &mut original_slate).is_err());
@@ -4661,6 +4713,7 @@ mod owner_v3_helpers_tests {
 			original_slate: original_slate.clone(),
 			expected_peer_public_key: "peer".to_string(),
 			expected_response: SlatePurpose::InvoiceResponse,
+			rejection: None,
 		};
 
 		let mut reflected_initial = original_slate.clone();
@@ -4695,6 +4748,7 @@ mod owner_v3_helpers_tests {
 			original_slate: invoice_response.clone(),
 			expected_peer_public_key: "peer".to_string(),
 			expected_response: SlatePurpose::FullSlate,
+			rejection: None,
 		};
 
 		let mut empty_response = invoice_response.clone();
@@ -4731,6 +4785,7 @@ mod owner_v3_helpers_tests {
 			original_slate: invoice_response.clone(),
 			expected_peer_public_key: "peer".to_string(),
 			expected_response: SlatePurpose::FullSlate,
+			rejection: None,
 		};
 
 		let mut compact_response = invoice_response;

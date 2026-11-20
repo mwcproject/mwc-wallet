@@ -1101,16 +1101,14 @@ impl Slate {
 		Ok(())
 	}
 
-	/// Compare two slates for invoice: sended and responded. Just want to check if sender didn't mess with slate
+	/// Check the payer's response against the original invoice. The payer refreshes
+	/// `height` from its own chain tip when processing the invoice.
 	pub fn compare_slates_invoice(invoice_slate: &Self, respond_slate: &Self) -> Result<(), Error> {
 		if invoice_slate.id != respond_slate.id {
 			return Err(Error::SlateValidation("uuid mismatch".to_string()));
 		}
 		if invoice_slate.amount != respond_slate.amount {
 			return Err(Error::SlateValidation("amount mismatch".to_string()));
-		}
-		if invoice_slate.height != respond_slate.height {
-			return Err(Error::SlateValidation("height mismatch".to_string()));
 		}
 		if invoice_slate.ttl_cutoff_height != respond_slate.ttl_cutoff_height {
 			return Err(Error::SlateValidation("ttl_cutoff mismatch".to_string()));
@@ -2987,6 +2985,25 @@ mod tests {
 
 	fn initial_invoice_slate(secp: &Secp256k1) -> Slate {
 		initial_invoice_slate_from_context(secp, &test_context(secp, false))
+	}
+
+	#[test]
+	fn compare_slates_invoice_allows_the_payer_to_refresh_the_chain_tip() {
+		let secp = test_secp();
+		let mut invoice = initial_invoice_slate(&secp);
+		invoice.height = 100;
+		let mut response = invoice.clone();
+		response.participant_data.push(responder(&secp, true));
+		for payer_tip in [99, 100, 101] {
+			response.height = payer_tip;
+			Slate::compare_slates_invoice(&invoice, &response).unwrap();
+		}
+
+		response.ttl_cutoff_height = Some(120);
+		assert!(Slate::compare_slates_invoice(&invoice, &response).is_err());
+		response.ttl_cutoff_height = invoice.ttl_cutoff_height;
+		response.lock_height = 120;
+		assert!(Slate::compare_slates_invoice(&invoice, &response).is_err());
 	}
 
 	/// The payer's response slate and the issuer-finalized response for it:

@@ -17,6 +17,7 @@ use super::types::{
 	Publisher, Subscriber, SubscriptionHandler,
 };
 use crate::adapters::types::MWCMQSAddress;
+use crate::client_utils::safe_http_text;
 use crate::error::Error;
 use mwc_wallet_libwallet::proof::crypto;
 use mwc_wallet_libwallet::proof::crypto::Hex;
@@ -49,7 +50,7 @@ use mwc_wallet_util::mwc_crates::log::{error, info, warn};
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Secp256k1};
 use std::collections::{HashMap, hash_map::Entry};
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -59,6 +60,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type MqsListenerHandle = JoinHandle<Result<(), Error>>;
 const MQS_WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_MQS_RESPONSE_BYTES: usize = 100_000_000;
 static NEXT_MWCMQS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Final state of one exact MQS listener instance.
@@ -848,13 +850,12 @@ impl MwcMqsChannel {
 		}
 	}
 
-	fn send_tx_to_mqs(
+	fn post_slate_to_mqs(
 		slate: &Slate,
 		des_address: &MWCMQSAddress,
 		mwcmqs_publisher: &MWCMQPublisher,
-		rx_slate: Receiver<Slate>,
 		secp: &Secp256k1,
-	) -> Result<Slate, Error> {
+	) -> Result<(), Error> {
 		mwcmqs_publisher
 			.post_slate(&slate, des_address, secp)
 			.map_err(|e| {
@@ -880,13 +881,7 @@ impl MwcMqsChannel {
 			);
 		}
 
-		//expect to get slate back.
-		let slate_returned = rx_slate
-			.recv_timeout(Duration::from_secs(120))
-			.map_err(|e| {
-				Error::MqsGenericError(format!("MQS unable to process slate {}, {}", slate.id, e))
-			})?;
-		return Ok(slate_returned);
+		Ok(())
 	}
 
 	#[cfg(feature = "swaps")]
@@ -954,7 +949,15 @@ impl SlateSender for MwcMqsChannel {
 				expected_response,
 				tx_slate,
 			)?;
-			let res = Self::send_tx_to_mqs(slate, &des_address, &mwcmqs_publisher, rx_slate, secp);
+			let res = Self::post_slate_to_mqs(slate, &des_address, &mwcmqs_publisher, secp)
+				.and_then(|()| {
+					wait_for_mqs_response(&slate.id, rx_slate, Duration::from_secs(120), || {
+						mwcmqs_subscriber
+							.broker
+							.handler
+							.response_rejection(&slate.id, &waiter_token)
+					})
+				});
 			mwcmqs_subscriber.reset_notification_channels(&slate.id, &waiter_token);
 			res
 		} else {
@@ -964,6 +967,24 @@ impl SlateSender for MwcMqsChannel {
 			)));
 		}
 	}
+}
+
+fn wait_for_mqs_response(
+	slate_id: &uuid::Uuid,
+	receiver: Receiver<Slate>,
+	timeout: Duration,
+	rejection: impl FnOnce() -> Option<String>,
+) -> Result<Slate, Error> {
+	receiver.recv_timeout(timeout).map_err(|error| {
+		if error == RecvTimeoutError::Timeout
+			&& let Some(reason) = rejection()
+		{
+			return Error::MqsGenericError(format!(
+				"MQS response for slate {slate_id} was rejected: {reason}"
+			));
+		}
+		Error::MqsGenericError(format!("MQS unable to process slate {slate_id}, {error}"))
+	})
 }
 
 #[cfg(feature = "swaps")]
@@ -1558,6 +1579,28 @@ fn serialize_mqs_listener_signature(signature: &EcdsaSignature) -> String {
 	mwc_wallet_util::mwc_util::to_hex(&signature[..])
 }
 
+fn read_mqs_response(response: impl Read) -> io::Result<String> {
+	let mut bytes = Vec::new();
+	response
+		.take(MAX_MQS_RESPONSE_BYTES as u64 + 1)
+		.read_to_end(&mut bytes)?;
+	if bytes.len() > MAX_MQS_RESPONSE_BYTES {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidData,
+			"MQS broker response exceeds 100 MB",
+		));
+	}
+	String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+}
+
+fn read_mqs_sender_response(response: reqwest::blocking::Response) -> Result<u64, Error> {
+	let status = response.status();
+	let body = read_mqs_response(response).map_err(|error| {
+		Error::MqsInvalidRespose("mwcmqs".to_string(), format!("HTTP {status}: {error}"))
+	})?;
+	parse_mqs_sender_response(status, &body)
+}
+
 fn parse_mqs_sender_response(status: reqwest::StatusCode, response: &str) -> Result<u64, Error> {
 	// The response body comes from a remote MQS endpoint. Escape control
 	// characters so a malicious or compromised server cannot inject terminal
@@ -1565,12 +1608,12 @@ fn parse_mqs_sender_response(status: reqwest::StatusCode, response: &str) -> Res
 	if !status.is_success() {
 		return Err(Error::MqsInvalidRespose(
 			"mwcmqs".to_string(),
-			format!("HTTP status {}: {}", status, escape_for_display(response)),
+			format!("HTTP status {}: {}", status, safe_http_text(response)),
 		));
 	}
 
 	let invalid_response =
-		|| Error::MqsInvalidRespose("mwcmqs".to_string(), escape_for_display(response));
+		|| Error::MqsInvalidRespose("mwcmqs".to_string(), safe_http_text(response));
 	let mut fields = response.split_whitespace();
 	if fields.next() != Some("lastSeen:") {
 		return Err(invalid_response());
@@ -1877,16 +1920,10 @@ impl MWCMQSBroker {
 		);
 		let response = client.post(&url).form(&params).send();
 
-		let mut response = response.map_err(|e| {
+		let response = response.map_err(|e| {
 			Error::MqsInvalidRespose(format!("mwcmqs connection error, {}", e), "".into())
 		})?;
-		let response_status = response.status();
-		let mut resp_str = "".to_string();
-		response
-			.read_to_string(&mut resp_str)
-			.map_err(|e| Error::MqsInvalidRespose(format!("mwcmqs i/o error, {}", e), "".into()))?;
-
-		let last_seen = parse_mqs_sender_response(response_status, &resp_str)?;
+		let last_seen = read_mqs_sender_response(response)?;
 		if last_seen > 3600000 {
 			self.do_log_warn(format!("\nWARNING: [{}] has not been connected to mwcmqs recently. This user might not receive the slate.",
 									 to.get_stripped()));
@@ -1964,16 +2001,10 @@ impl MWCMQSBroker {
 		);
 		let response = client.post(&url).form(&params).send();
 
-		let mut response = response.map_err(|e| {
+		let response = response.map_err(|e| {
 			Error::MqsInvalidRespose(format!("mwcmqs connection error, {}", e), "".into())
 		})?;
-		let response_status = response.status();
-		let mut resp_str = "".to_string();
-		response
-			.read_to_string(&mut resp_str)
-			.map_err(|e| Error::MqsInvalidRespose(format!("mwcmqs i/o error, {}", e), "".into()))?;
-
-		let last_seen = parse_mqs_sender_response(response_status, &resp_str)?;
+		let last_seen = read_mqs_sender_response(response)?;
 		if last_seen > 3600000 {
 			if mwc_wallet_util::mwc_util::is_console_output_enabled() {
 				println!(
@@ -2229,7 +2260,7 @@ impl MWCMQSBroker {
 
 			// get time from server
 			let time_now = match resp_result {
-				Ok(mut resp) => {
+				Ok(resp) => {
 					if !resp.status().is_success() {
 						let startup_error = format!(
 							"mwcmqs timenow request failed with HTTP status {}",
@@ -2239,17 +2270,21 @@ impl MWCMQSBroker {
 						report_mqs_startup(startup_sender, Err(startup_error));
 						break 'subscribe;
 					}
-					let mut resp_str = "".to_string();
-					let read_resp = resp.read_to_string(&mut resp_str);
+					let body = read_mqs_response(resp);
 					if self.stop_requested() {
 						break 'subscribe;
 					}
-					if !read_resp.is_ok() {
-						self.print_error([].to_vec(), "couldn't contact mwcmqs server", -10);
-						thread::sleep(Duration::from_millis(1000));
-						continue;
-					} else {
-						resp_str
+					match body {
+						Ok(time) => time,
+						Err(error) => {
+							self.print_error(
+								Vec::new(),
+								&format!("Unable to read MWCMQS server time: {error}"),
+								-10,
+							);
+							thread::sleep(Duration::from_millis(1000));
+							continue;
+						}
 					}
 				}
 				Err(_) => {
@@ -2376,7 +2411,7 @@ impl MWCMQSBroker {
 						}
 						thread::sleep(Duration::from_millis(5000));
 					}
-					Ok(mut resp) => {
+					Ok(resp) => {
 						if !resp.status().is_success() {
 							let response_error = format!(
 								"mwcmqs listener request failed with HTTP status {}",
@@ -2393,29 +2428,19 @@ impl MWCMQSBroker {
 							continue;
 						}
 
-						let mut resp_str = "".to_string();
-						let read_resp = resp.read_to_string(&mut resp_str);
+						let body = read_mqs_response(resp);
 						if self.stop_requested() {
 							break 'subscribe;
 						}
-						if !read_resp.is_ok() {
-							self.do_log_info(format!(
-								"io error occured while trying to connect to {}. Will sleep for 5 second and will reconnect.",
-								&format!("https://{}:{}", self.mwcmqs_domain, self.mwcmqs_port)
-							));
-							let response_error = format!("Error: {:?}", read_resp);
-							self.healthy.store(false, Ordering::Release);
-							self.do_log_error(response_error.clone());
-							if startup_sender.is_some() {
-								report_mqs_startup(startup_sender, Err(response_error));
-								break 'subscribe;
-							}
-							is_in_warning = true;
-							thread::sleep(Duration::from_millis(5000));
-							continue;
-						}
-
-						let listener_reply = match parse_mqs_listener_reply(&resp_str) {
+						let listener_reply = match body
+							.map_err(|error| {
+								format!(
+									"Unable to read MWCMQS listener response from {}:{}: {error}",
+									self.mwcmqs_domain, self.mwcmqs_port
+								)
+							})
+							.and_then(|body| parse_mqs_listener_reply(&body))
+						{
 							Ok(reply) => reply,
 							Err(parse_error) => {
 								self.healthy.store(false, Ordering::Release);
@@ -2830,6 +2855,71 @@ mod tests {
 	}
 
 	#[test]
+	fn mqs_broker_enforces_the_limit_while_reading() {
+		let limit = MAX_MQS_RESPONSE_BYTES as u64;
+		let exact = io::repeat(b' ').take(limit);
+		assert_eq!(
+			read_mqs_response(exact).unwrap().len(),
+			MAX_MQS_RESPONSE_BYTES
+		);
+
+		let mut oversized = io::repeat(b' ').take(limit + 2);
+		let error = read_mqs_response(&mut oversized).unwrap_err();
+		assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+		assert!(error.to_string().contains("100 MB"));
+		assert_eq!(oversized.limit(), 1);
+		assert!(read_mqs_response(&[0xff][..]).is_err());
+	}
+
+	#[test]
+	fn mqs_wait_returns_a_valid_reply_or_the_recorded_reason_at_timeout() {
+		let slate = Slate::blank(2, true).unwrap();
+		let id = slate.id;
+		let (sender, receiver) = channel();
+		sender.send(slate).unwrap();
+		assert_eq!(
+			wait_for_mqs_response(&id, receiver, Duration::ZERO, || panic!(
+				"a valid reply wins"
+			))
+			.unwrap()
+			.id,
+			id
+		);
+
+		let (_sender, receiver) = channel();
+		let rejected = wait_for_mqs_response(&id, receiver, Duration::ZERO, || {
+			Some("invalid invoice response".into())
+		})
+		.unwrap_err();
+		assert!(
+			rejected
+				.to_string()
+				.contains("was rejected: invalid invoice response")
+		);
+
+		let (sender, receiver) = channel();
+		let timeout = wait_for_mqs_response(&id, receiver, Duration::ZERO, || None).unwrap_err();
+		assert!(
+			timeout
+				.to_string()
+				.contains(&RecvTimeoutError::Timeout.to_string())
+		);
+		drop(sender);
+
+		let (sender, receiver) = channel();
+		drop(sender);
+		let disconnected = wait_for_mqs_response(&id, receiver, Duration::ZERO, || {
+			panic!("a disconnection has its own error")
+		})
+		.unwrap_err();
+		assert!(
+			disconnected
+				.to_string()
+				.contains(&RecvTimeoutError::Disconnected.to_string())
+		);
+	}
+
+	#[test]
 	fn sender_response_requires_success_status_and_exact_last_seen_grammar() {
 		for response in ["lastSeen: 0\n", "lastSeen: 0\r\n"] {
 			assert_eq!(
@@ -2866,6 +2956,15 @@ mod tests {
 		let msg = format!("{}", err);
 		assert!(!msg.chars().any(char::is_control));
 		assert!(msg.contains("\\u001b"));
+
+		let large_error = "x".repeat(crate::client_utils::MAX_HTTP_DIAGNOSTIC_BYTES + 128);
+		for status in [reqwest::StatusCode::OK, reqwest::StatusCode::BAD_REQUEST] {
+			let error = parse_mqs_sender_response(status, &large_error)
+				.unwrap_err()
+				.to_string();
+			assert!(error.contains("...[truncated]"));
+			assert!(!error.contains(&large_error));
+		}
 	}
 
 	#[test]
