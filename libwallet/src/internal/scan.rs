@@ -1361,6 +1361,8 @@ struct WalletTxInfo {
 	output_commit: HashSet<String>,
 	// Output commitments directly recorded by this account-local transaction log.
 	owned_output_commit: HashSet<String>,
+	// Chain evidence shared by legacy and cancelled-receipt recovery in this scan.
+	observed_receive_height: Option<u64>,
 	kernel_validation: Option<bool>, // Kernel validation flag. None - mean not validated because of height
 }
 
@@ -1381,9 +1383,57 @@ impl WalletTxInfo {
 				.collect(),
 			output_commit: owned_output_commit.clone(),
 			owned_output_commit,
+			observed_receive_height: None,
 			tx_log,
 			kernel_validation: None,
 		}
+	}
+
+	fn find_receive_height(&self, outputs: &HashMap<String, WalletOutputInfo>) -> Option<u64> {
+		let needs_height = matches!(
+			self.tx_log.tx_type,
+			TxLogEntryType::TxReverted | TxLogEntryType::TxReceivedCancelled
+		) || (self.tx_log.tx_type == TxLogEntryType::TxReceived
+			&& !self.tx_log.confirmed
+			&& self.tx_log.kernel_excess.is_none());
+		if !needs_height {
+			return None;
+		}
+		let latest_height = |commits: &HashSet<String>| {
+			commits
+				.iter()
+				.filter_map(|commit| outputs.get(commit))
+				.filter(|out| {
+					out.at_chain == Some(true)
+						&& out.output.root_key_id == self.tx_log.parent_key_id
+				})
+				.map(|out| out.output.height)
+				.max()
+		};
+		// Prefer the receipt's own outputs. In incomplete history the stored transaction
+		// may supply the only match. The latest match gives the fewest confirmations.
+		latest_height(&self.owned_output_commit).or_else(|| latest_height(&self.output_commit))
+	}
+
+	fn confirm_at_height(
+		&mut self,
+		client: &impl NodeClient,
+		height: u64,
+		session: &NodeReadSession,
+		operation: &str,
+	) -> Result<(), Error> {
+		let header = client.get_header_info(height).map_err(|e| {
+			Error::Node(format!(
+				"{} failed to read header at height {}: {}",
+				operation, height, e
+			))
+		})?;
+		session.ensure_connection(client, operation)?;
+		self.tx_log.update_confirmation_ts(header.confirmed_time)?;
+		self.tx_log.output_height = height;
+		self.tx_log.confirmed = true;
+		self.updated = true;
+		Ok(())
 	}
 
 	// read all commit from the transaction tx.
@@ -3044,8 +3094,7 @@ where
 	// We don't want to cancel the transactions. Let's user do that.
 	// We can uncancel transactions if it is confirmed
 	validate_transactions(
-		wallet,
-		keychain_mask,
+		wallet.w2n_client(),
 		&mut transactions,
 		&outputs,
 		&replay_candidate_commits,
@@ -3054,8 +3103,13 @@ where
 
 	// Checking for output to transaction mapping. We don't want to see active outputs without trsansaction or with cancelled transactions
 	// we might unCancel transaction if output was found but all mapped transactions are cancelled (user just a cheater)
-	let duplicated_coinbase_txs =
-		validate_outputs_ownership(wallet, &mut outputs, &mut transactions, session)?;
+	let duplicated_coinbase_txs = validate_outputs_ownership(
+		wallet.get_context_id(),
+		wallet.w2n_client(),
+		&mut outputs,
+		&mut transactions,
+		session,
+	)?;
 
 	// A normal active sender which consumes a currently detected replay output
 	// already protects that output. Preserve the whole logical self-send during
@@ -3433,19 +3487,13 @@ where
 // Processing slate based transactions. Just need to update 'confirmed flag' and height
 // We don't want to cancel the transactions. Let's user do that.
 // We can uncancel transactions if it is confirmed
-fn validate_transactions<'a, T: ?Sized, C, K>(
-	wallet: &mut T,
-	_keychain_mask: Option<&SecretKey>,
+fn validate_transactions(
+	client: &impl NodeClient,
 	transactions: &mut HashMap<TxUuidPlus, WalletTxInfo>,
 	outputs: &HashMap<String, WalletOutputInfo>,
 	replay_candidate_commits: &HashSet<String>,
 	session: &NodeReadSession,
-) -> Result<(), Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
+) -> Result<(), Error> {
 	for tx_info in transactions.values_mut() {
 		// Checking the kernel - the source of truth for transactions
 		if let Some(kernel_validation) = tx_info.kernel_validation {
@@ -3464,26 +3512,12 @@ where
 				}
 
 				if !tx_info.tx_log.confirmed {
-					tx_info.tx_log.confirmed = true;
-
-					// The kernel was just proven to be on chain, so this header
-					// exists; a read failure is a node/transport problem and must
-					// not leave a confirmed record without its confirmation data.
-					let hdr_info = wallet
-						.w2n_client()
-						.get_header_info(tx_info.tx_log.output_height)
-						.map_err(|e| {
-							Error::Node(format!(
-								"Wallet transaction validation failed to read header at height {}: {}",
-								tx_info.tx_log.output_height, e
-							))
-						})?;
-					session
-						.ensure_connection(wallet.w2n_client(), "Wallet transaction validation")?;
-					tx_info
-						.tx_log
-						.update_confirmation_ts(hdr_info.confirmed_time)?;
-					tx_info.updated = true;
+					tx_info.confirm_at_height(
+						client,
+						tx_info.tx_log.output_height,
+						session,
+						"Wallet transaction validation",
+					)?;
 
 					if !change_update_sent {
 						info!(
@@ -3543,7 +3577,8 @@ where
 			}
 		}
 
-		update_non_kernel_transaction(wallet, tx_info, outputs, replay_candidate_commits, session)?;
+		tx_info.observed_receive_height = tx_info.find_receive_height(outputs);
+		update_non_kernel_transaction(client, tx_info, outputs, replay_candidate_commits, session)?;
 
 		// Update confirmation flag fr the cancelled.
 		if tx_info.tx_log.is_cancelled_reverted() {
@@ -3616,17 +3651,13 @@ fn canonical_coinbase_transaction(
 
 // Checking for output to transaction mapping. We don't want to see active outputs without trsansaction or with cancelled transactions
 // we might unCancel transaction if output was found but all mapped transactions are cancelled (user just a cheater)
-fn validate_outputs_ownership<'a, T: ?Sized, C, K>(
-	wallet: &mut T,
+fn validate_outputs_ownership(
+	context_id: u32,
+	client: &impl NodeClient,
 	outputs: &mut HashMap<String, WalletOutputInfo>,
 	transactions: &mut HashMap<TxUuidPlus, WalletTxInfo>,
 	session: &NodeReadSession,
-) -> Result<Vec<TxLogEntry>, Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
+) -> Result<Vec<TxLogEntry>, Error> {
 	let mut duplicated_coinbase_tx_ids: HashSet<TxUuidPlus> = HashSet::new();
 	for w_out in outputs.values_mut() {
 		// For every output checking to how many transaction it belong as Input and Output
@@ -3674,7 +3705,7 @@ where
 				}
 			} else {
 				report_transaction_collision(
-					wallet.get_context_id(),
+					context_id,
 					&w_out.commit,
 					&w_out.tx_output_uuid,
 					&transactions,
@@ -3685,7 +3716,7 @@ where
 
 		if in_active > 1 {
 			report_transaction_collision(
-				wallet.get_context_id(),
+				context_id,
 				&w_out.commit,
 				&w_out.tx_input_uuid,
 				&transactions,
@@ -3716,16 +3747,16 @@ where
 					w_out.updated = true;
 				}
 				if out_active == 0 && out_cancelled > 0 {
-					recover_first_cancelled(wallet, &w_out.tx_output_uuid, transactions, session)?;
+					recover_first_cancelled(client, &w_out.tx_output_uuid, transactions, session)?;
 				}
 			}
 			OutputStatus::Spent => {
 				// output have to have some valid transation. User cancel all of them?
 				if out_active == 0 && out_cancelled > 0 {
-					recover_first_cancelled(wallet, &w_out.tx_output_uuid, transactions, session)?;
+					recover_first_cancelled(client, &w_out.tx_output_uuid, transactions, session)?;
 				}
 				if in_active == 0 && in_cancelled > 0 {
-					recover_first_cancelled(wallet, &w_out.tx_input_uuid, transactions, session)?;
+					recover_first_cancelled(client, &w_out.tx_input_uuid, transactions, session)?;
 				}
 			}
 			OutputStatus::Unconfirmed | OutputStatus::Reverted => {
@@ -3749,7 +3780,7 @@ where
 					w_out.updated = true;
 				}
 				if out_active == 0 && out_cancelled > 0 {
-					recover_first_cancelled(wallet, &w_out.tx_output_uuid, transactions, session)?;
+					recover_first_cancelled(client, &w_out.tx_output_uuid, transactions, session)?;
 				}
 			}
 		}
@@ -4413,22 +4444,14 @@ fn non_kernel_transaction_evidence(
 	}
 }
 
-fn update_non_kernel_transaction<'a, T: ?Sized, C, K>(
-	wallet: &mut T,
+fn update_non_kernel_transaction(
+	client: &impl NodeClient,
 	tx_info: &mut WalletTxInfo,
 	outputs: &HashMap<String, WalletOutputInfo>,
 	replay_candidate_commits: &HashSet<String>,
 	session: &NodeReadSession,
-) -> Result<(), Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
-	// Handle legacy broken data whose transaction kernel is unavailable.
-	// Records old enough to lack this metadata are expected to be far below the
-	// active scan horizon. This fallback reconciles their recorded state; it is
-	// not expected to rediscover or replace their historical confirmation height.
+) -> Result<(), Error> {
+	// A live receipt supplies its own confirmation height even with incomplete local history.
 	if tx_info.tx_log.kernel_excess.is_none() {
 		match non_kernel_transaction_evidence(tx_info, outputs, replay_candidate_commits) {
 			NonKernelTransactionEvidence::Confirmed => {
@@ -4437,28 +4460,15 @@ where
 					tx_info.updated = true;
 				}
 				if !tx_info.tx_log.confirmed {
-					tx_info.tx_log.confirmed = true;
-					// At least one output mapped to this transaction was proven to
-					// be on chain, so this header exists; a read failure is a
-					// node/transport problem and must not leave a confirmed
-					// record without its confirmation data.
-					let hdr_info = wallet
-						.w2n_client()
-						.get_header_info(tx_info.tx_log.output_height)
-						.map_err(|e| {
-							Error::Node(format!(
-								"Wallet legacy transaction validation failed to read header at height {}: {}",
-								tx_info.tx_log.output_height, e
-							))
-						})?;
-					session.ensure_connection(
-						wallet.w2n_client(),
+					let height = tx_info
+						.observed_receive_height
+						.unwrap_or(tx_info.tx_log.output_height);
+					tx_info.confirm_at_height(
+						client,
+						height,
+						session,
 						"Wallet legacy transaction validation",
 					)?;
-					tx_info
-						.tx_log
-						.update_confirmation_ts(hdr_info.confirmed_time)?;
-					tx_info.updated = true;
 				}
 			}
 			NonKernelTransactionEvidence::Unconfirmed => {
@@ -4595,17 +4605,12 @@ fn report_transaction_collision(
 // By some reasons output exist but all related transactions are cancelled. Let's activate one of them
 // Note! There is no analisys what transaction to activate. As a result that can trigger the transaction collision.
 // We don't want to implement complicated algorithm to handle that. User suppose to be sane and not cancell transactions without reason.
-fn recover_first_cancelled<'a, T: ?Sized, C, K>(
-	wallet: &mut T,
+fn recover_first_cancelled(
+	client: &impl NodeClient,
 	tx_uuid: &HashSet<TxUuidPlus>,
 	transactions: &mut HashMap<TxUuidPlus, WalletTxInfo>,
 	session: &NodeReadSession,
-) -> Result<(), Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
+) -> Result<(), Error> {
 	// let's revert first non cancelled
 	for uuid in tx_uuid {
 		if let Some(wtx) = transactions.get_mut(uuid) {
@@ -4624,26 +4629,15 @@ where
 						));
 					}
 				};
-				wtx.tx_log.confirmed = true;
-				// The transaction is being recovered because its outputs were
-				// found on chain, so this header exists; a read failure is a
-				// node/transport problem and must not leave a recovered record
-				// without its confirmation data.
-				let hdr_info = wallet
-					.w2n_client()
-					.get_header_info(wtx.tx_log.output_height)
-					.map_err(|e| {
-						Error::Node(format!(
-							"Wallet cancelled transaction recovery failed to read header at height {}: {}",
-							wtx.tx_log.output_height, e
-						))
-					})?;
-				session.ensure_connection(
-					wallet.w2n_client(),
+				let height = wtx
+					.observed_receive_height
+					.unwrap_or(wtx.tx_log.output_height);
+				wtx.confirm_at_height(
+					client,
+					height,
+					session,
 					"Wallet cancelled transaction recovery",
 				)?;
-				wtx.tx_log.update_confirmation_ts(hdr_info.confirmed_time)?;
-				wtx.updated = true;
 				warn!(
 					"Changing transaction {} state from {:?} to {:?}",
 					wtx.tx_uuid.uuid_str, prev_tx_state, wtx.tx_log.tx_type
@@ -5776,6 +5770,53 @@ mod scan_consistency_tests {
 	}
 
 	#[test]
+	fn recovered_receipt_uses_observed_output_height_and_header_time() -> Result<(), Error> {
+		let client = ScanConsistencyNodeClient::new("receipt-tip", false);
+		client.set_tip_height(110);
+		let session = NodeReadSession::start(&client, "Receipt recovery test")?;
+		let commit = test_commitment(21);
+		let commit_hex = mwc_util::to_hex(&commit.0);
+		let wrong_kernel = Some(test_commitment(22));
+		for (tx_type, kernel, validation, was_confirmed) in [
+			(TxLogEntryType::TxReverted, wrong_kernel, None, false),
+			(TxLogEntryType::TxReceivedCancelled, None, None, false),
+			(TxLogEntryType::TxReceived, wrong_kernel, Some(false), true),
+		] {
+			let (uuid, mut tx) =
+				test_wallet_tx(&Identifier::zero(), 1, "receipt", tx_type, vec![commit]);
+			tx.tx_log.kernel_excess = kernel;
+			tx.kernel_validation = validation;
+			tx.tx_log.confirmed = was_confirmed;
+			tx.tx_log.output_height = 100;
+			tx.tx_log
+				.update_confirmation_ts(client.get_header_info(100)?.confirmed_time)?;
+			let mut out = test_wallet_output_info(&commit_hex, OutputStatus::Unspent, true);
+			out.output.height = 110;
+			out.add_tx_output_uuid(&uuid);
+			let mut outputs = HashMap::from([(commit_hex.clone(), out)]);
+			let mut transactions = HashMap::from([(uuid.clone(), tx)]);
+			validate_transactions(
+				&client,
+				&mut transactions,
+				&outputs,
+				&HashSet::new(),
+				&session,
+			)?;
+			validate_outputs_ownership(0, &client, &mut outputs, &mut transactions, &session)?;
+
+			let receipt = &transactions[&uuid].tx_log;
+			assert!(receipt.confirmed);
+			assert_eq!(receipt.tx_type, TxLogEntryType::TxReceived);
+			assert_eq!(receipt.output_height, 110);
+			assert_eq!(receipt.confirmation_ts.unwrap().timestamp(), 110);
+			assert_eq!(outputs[&commit_hex].output.status, OutputStatus::Unspent);
+			assert!(outputs[&commit_hex].output.eligible_to_spend(110, 1));
+			assert!(!outputs[&commit_hex].output.eligible_to_spend(110, 2));
+		}
+		Ok(())
+	}
+
+	#[test]
 	fn output_creator_map_uses_account_local_log_ownership() {
 		let parent =
 			ExtKeychain::derive_key_id(2, 0, 0, 0, 0).expect("test account path should derive");
@@ -6341,7 +6382,9 @@ mod scan_consistency_tests {
 			Ok(HeaderInfo {
 				height,
 				hash: Self::hash_at_height(&self.header_hash.lock(), height),
-				confirmed_time: String::new(),
+				confirmed_time: chrono::DateTime::from_timestamp(i64::try_from(height).unwrap(), 0)
+					.unwrap()
+					.to_rfc3339(),
 				version: 1,
 				nonce: 0,
 				total_difficulty: 100,
