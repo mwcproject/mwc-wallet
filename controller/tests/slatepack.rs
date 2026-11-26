@@ -340,7 +340,7 @@ fn slatepack_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwall
 
 			println!("receive_tx read slate: {:?}", slate);
 
-			slate = api.finalize_tx(m, None, &slate, true)?;
+			slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 
 			println!("finalize_tx write slate: {:?}", slate);
 

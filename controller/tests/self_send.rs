@@ -225,6 +225,8 @@ fn self_send_test_impl(
 				get_session(&mut sender_session, use_sessions),
 				&slate,
 				true,
+				None,
+				None,
 			)?;
 			api.post_tx(m, slate.tx_or_err()?, false)?; // mines a block
 

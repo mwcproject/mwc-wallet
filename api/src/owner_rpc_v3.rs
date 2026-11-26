@@ -4443,13 +4443,14 @@ where
 			Owner::decrypt_versioned_slate(self, (&token.keychain_mask).as_ref(), in_slate)
 				.map_err(|e| Error::SlatepackDecodeError(format!("{}", e)))?;
 
-		let out_slate = Owner::finalize_tx_with_output_version(
+		let out_slate = Owner::finalize_tx(
 			self,
 			(&token.keychain_mask).as_ref(),
 			None,
 			&slate_from,
 			true,
 			Some(version.clone()),
+			None,
 		)?;
 
 		let res_slate = Owner::encrypt_slate(

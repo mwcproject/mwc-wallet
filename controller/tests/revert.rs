@@ -213,7 +213,7 @@ fn revert(
 				)?;
 			api.tx_lock_outputs(m, None, &slate, None, 0)?;
 			let slate = client1.send_tx_slate_direct("wallet2", &slate)?;
-			let slate = api.finalize_tx(m, None, &slate, true)?;
+			let slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 			tx = slate.tx;
 
 			Ok(())

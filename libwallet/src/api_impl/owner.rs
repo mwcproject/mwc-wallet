@@ -55,6 +55,7 @@ use mwc_wallet_util::mwc_crates::digest::Digest;
 use mwc_wallet_util::mwc_crates::ed25519_dalek::Signer;
 use mwc_wallet_util::mwc_crates::sha2::Sha256;
 use std::cmp;
+use std::collections::HashSet;
 use std::convert::TryInto;
 use std::io::Write;
 use std::sync::Arc;
@@ -421,6 +422,51 @@ where
 	TxProof::get_stored_tx_proof(w.get_data_file_dir(), &uuid.to_string())
 }
 
+/// Translate application exclusions to a selection restriction under the wallet lock.
+/// Do not filter on maturity: a later selection may observe a newer chain tip.
+fn permitted_send_outputs<'a, T: ?Sized, C, K>(
+	w: &mut T,
+	secp: &Secp256k1,
+	mask: Option<&SecretKey>,
+	parent: &Identifier,
+	allowed: &Option<HashSet<String>>,
+	excluded: &HashSet<String>,
+) -> Result<Option<HashSet<String>>, Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	if excluded.is_empty() {
+		return Ok(allowed.clone());
+	}
+	let keychain = w.keychain(secp, mask)?;
+	let mut permitted = HashSet::new();
+	for out in w.iter()? {
+		if out.root_key_id != *parent {
+			continue;
+		}
+		let commit = match out.commit {
+			Some(commit) => commit,
+			None => mwc_util::to_hex(
+				&keychain
+					.commit(secp, out.value, &out.key_id, SwitchCommitmentType::Regular)?
+					.0,
+			),
+		};
+		if !excluded.contains(&commit)
+			&& allowed
+				.as_ref()
+				.map(|a| a.contains(&commit))
+				.unwrap_or(true)
+		{
+			permitted.insert(commit);
+		}
+	}
+	// Some(empty) means no inputs are permitted, not unrestricted selection.
+	Ok(Some(permitted))
+}
+
 /// Initiate tx as sender
 /// Caller is responsible for wallet refresh
 pub fn init_send_tx<'a, T: ?Sized, C, K>(
@@ -445,17 +491,42 @@ where
 	}
 
 	let parent_key_id = match &args.src_acct_name {
-		Some(d) => {
-			// An explicitly named source account must exist. Silently falling
-			// back to the active account would select and lock outputs from an
-			// account the caller did not name (e.g. a misspelled --from).
-			match w.get_acct_path(d.clone())? {
-				Some(p) => p.path,
-				None => return Err(Error::UnknownAccountLabel(d.clone())),
-			}
-		}
+		Some(name) => w
+			.get_acct_path(name.clone())?
+			.ok_or_else(|| Error::UnknownAccountLabel(name.clone()))?
+			.path,
 		None => w.parent_key_id(),
 	};
+
+	let original_outputs = args.outputs.clone();
+	let mut args = args.clone();
+	args.outputs = permitted_send_outputs(
+		w,
+		secp,
+		keychain_mask,
+		&parent_key_id,
+		&args.outputs,
+		&args.excluded_outputs,
+	)?;
+	if args.use_max_amount {
+		let height = w.w2n_client().get_chain_tip()?.0;
+		let coins = selection::select_coins(
+			w,
+			u64::MAX,
+			height,
+			args.minimum_confirmations,
+			args.max_outputs,
+			true,
+			&parent_key_id,
+			&args.outputs,
+			args.exclude_change_outputs.unwrap_or(false),
+			args.minimum_confirmations_change_outputs,
+			0,
+			None,
+		)?;
+		args.amount = selection::sum_output_values(&coins)?;
+		args.amount_includes_fee = Some(true);
+	}
 
 	let sanitized_message = match &args.message {
 		Some(m) => {
@@ -505,6 +576,10 @@ where
 	// Updating height because it is lookup height for the kernel
 	slate.height = w.w2n_client().get_chain_tip()?.0;
 	let h = slate.height;
+	// Preserve the fee approved from the estimate throughout the slate exchange.
+	// Late-lock finalization already selects inputs for a fixed context.fee;
+	// using the same policy at send keeps creation and finalization consistent.
+	// Refreshed inputs may change, but selection must support the agreed fee or fail.
 	let mut context = if args.late_lock.unwrap_or(false) {
 		if !slate.compact_slate {
 			return Err(Error::GenericError(
@@ -533,7 +608,7 @@ where
 			keychain_mask,
 			&mut slate,
 			&args.min_fee,
-			None,
+			args.fixed_fee,
 			args.minimum_confirmations,
 			args.max_outputs,
 			args.num_change_outputs,
@@ -551,6 +626,12 @@ where
 			args.amount_includes_fee.unwrap_or(false),
 		)?
 	};
+
+	if let Some(late) = context.late_lock_args.as_mut() {
+		// Persist the caller's restriction, not the transient maturity-independent
+		// allowlist derived from exclusions. Future unlocked inputs remain usable.
+		late.outputs = original_outputs;
+	}
 
 	// Inputs and change are now known, but the recipient outputs are still
 	// missing. Only a requested SP exchange needs this transport size budget.
@@ -1377,7 +1458,9 @@ where
 	)
 }
 
-/// Finalize slate
+/// Finalize slate. If output_version is set, check its size budget before committing
+/// late locks or consuming the signing context. Current output exclusions augment
+/// the exclusions saved at initiation and apply only to late-lock input selection.
 /// Context needed for mwc713 proof of sending funds through mwcmqs
 /// Note: do_proof will be used if proof data exist. It is needed to disable proof if it is not needed (MWCMQS case). Specify true if you don't know
 pub fn finalize_tx<'a, T: ?Sized, C, K>(
@@ -1389,39 +1472,8 @@ pub fn finalize_tx<'a, T: ?Sized, C, K>(
 	refresh_from_node: bool,
 	#[cfg(feature = "test-support")] use_test_rng: bool,
 	do_proof: bool,
-) -> Result<(Slate, Context), Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
-	finalize_tx_with_output_version(
-		w,
-		secp,
-		keychain_mask,
-		tx_session,
-		slate,
-		refresh_from_node,
-		#[cfg(feature = "test-support")]
-		use_test_rng,
-		do_proof,
-		None,
-	)
-}
-
-/// Finalize with a known response format. SP size validation runs on the
-/// rebuilt transaction before committing late locks or consuming its context.
-/// None leaves the output format to the caller of the unversioned API.
-pub fn finalize_tx_with_output_version<'a, T: ?Sized, C, K>(
-	w: &mut T,
-	secp: &mut Secp256k1,
-	keychain_mask: Option<&SecretKey>,
-	tx_session: &mut Option<&mut TxSession>,
-	slate: &Slate,
-	refresh_from_node: bool,
-	#[cfg(feature = "test-support")] use_test_rng: bool,
-	do_proof: bool,
 	output_version: Option<SlateVersion>,
+	current_exclusions: Option<&HashSet<String>>,
 ) -> Result<(Slate, Context), Error>
 where
 	T: WalletBackend<'a, C, K>,
@@ -1461,7 +1513,18 @@ where
 	let parent_key_id = context.parent_key_id.clone();
 	let mut preflight_checked = false;
 
-	if let Some(args) = context.late_lock_args.clone() {
+	if let Some(mut args) = context.late_lock_args.clone() {
+		if let Some(exclusions) = current_exclusions {
+			args.excluded_outputs.extend(exclusions.iter().cloned());
+		}
+		args.outputs = permitted_send_outputs(
+			w,
+			secp,
+			keychain_mask,
+			&parent_key_id,
+			&args.outputs,
+			&args.excluded_outputs,
+		)?;
 		// Build late-lock state on a private candidate. The original durable or
 		// session context retains its retry instructions until the complete lock
 		// plan has passed every peer-controlled validation.

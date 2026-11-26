@@ -169,6 +169,10 @@ subcommands:
             help: Minimal fee value. By default wallet selecting the minimal fee accepted by the network. This value can increase the fee if needed.
             long: min_fee
             takes_value: true
+        - fixed_fee:
+            help: Exact transaction fee in MWC, typically copied from --estimate-selection. A lower required fee still pays this amount; a higher required fee rejects the send. Cannot be used with --estimate-selection.
+            long: fixed_fee
+            takes_value: true
         - method:
             help: Method for sending this transaction. Please use http method to send data through tor
             short: m
@@ -218,6 +222,10 @@ subcommands:
             help: a comma separated list of custom outputs to include in transaction
             short: p
             long: outputs
+            takes_value: true
+        - excluded_outputs:
+            help: Comma-separated hex output commitments to exclude from estimation and sending. Saved for late-lock finalization, including outputs that are not yet spendable.
+            long: excluded_outputs
             takes_value: true
         - slatepack_recipient:
             help: send transaction as encoded slatepack for this recipient (wallet public key, similar to proof_address)
@@ -304,6 +312,10 @@ subcommands:
             help: Specify file to save the finalized slate.
             short: d
             long: dest
+            takes_value: true
+        - excluded_outputs:
+            help: Additional comma-separated hex output commitments to exclude during late-lock finalization. Combined with saved exclusions; already locked inputs are unchanged.
+            long: excluded_outputs
             takes_value: true
   - invoice:
       about: Initialize an invoice transaction.

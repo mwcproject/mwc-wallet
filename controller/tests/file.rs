@@ -357,7 +357,7 @@ fn file_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 				.to_slate()?
 				.0;
 			api.verify_slate_messages(m, &slate)?;
-			slate = api.finalize_tx(m, None, &slate, true)?;
+			slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 			api.post_tx(m, slate.tx_or_err()?, false)?;
 			Ok(())
 		},

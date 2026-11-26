@@ -20,6 +20,7 @@ use mwc_wallet_libwallet::types::U64_DATA_IDX_ADDRESS_INDEX;
 use mwc_wallet_libwallet::{SlatePurpose, foreign, owner};
 use mwc_wallet_util::mwc_crates::log::info;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+use std::collections::HashSet;
 use std::convert::TryFrom;
 
 pub fn finalize(
@@ -27,6 +28,7 @@ pub fn finalize(
 	slatepack: String,
 	fluff: Option<bool>,
 	nopost: Option<bool>,
+	excluded_outputs: HashSet<String>,
 ) -> Result<(), String> {
 	let wallet = crate::mwc_wallet_calls::get_wallet_instance(context_id)?;
 	let secp = Secp256k1::with_caps(ContextFlag::Commit)
@@ -107,6 +109,8 @@ pub fn finalize(
 			#[cfg(feature = "test-support")]
 			false,
 			true,
+			None,
+			Some(&excluded_outputs),
 		)
 		.map_err(|e| format!("Unable to finalize, {}", e))?;
 		slate_res

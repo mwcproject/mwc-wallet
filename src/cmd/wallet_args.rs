@@ -19,6 +19,7 @@ use mwc_wallet_util::mwc_api::TLSConfig;
 use mwc_wallet_util::mwc_core;
 use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::rpassword;
+use mwc_wallet_util::mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
@@ -489,6 +490,28 @@ pub fn parse_account_args(account_args: &ArgMatches) -> Result<command::AccountA
 	Ok(command::AccountArgs { create: create })
 }
 
+fn parse_excluded_outputs(value: Option<&str>) -> Result<HashSet<String>, ParseError> {
+	let Some(value) = value else {
+		return Ok(HashSet::new());
+	};
+	value
+		.split(',')
+		.map(|commit| {
+			let commit = commit.trim();
+			if commit.len() != PEDERSEN_COMMITMENT_SIZE * 2
+				|| !commit.bytes().all(|b| b.is_ascii_hexdigit())
+			{
+				return Err(ParseError::ArgumentError(format!(
+					"--excluded_outputs requires comma-separated {}-character hex commitments",
+					PEDERSEN_COMMITMENT_SIZE * 2,
+				)));
+			}
+			// Selection compares these strings with lowercase cached commitments.
+			Ok(commit.to_ascii_lowercase())
+		})
+		.collect()
+}
+
 pub fn parse_send_args(
 	secp: &Secp256k1,
 	context_id: u32,
@@ -515,6 +538,7 @@ pub fn parse_send_args(
 			("slatepack_recipient", "--slatepack_recipient"),
 			("slate_version", "--slate_version"),
 			("slatepack_qr", "--slatepack_qr"),
+			("fixed_fee", "--fixed_fee"),
 		] {
 			if args.value_source(arg)
 				== Some(mwc_wallet_util::mwc_crates::clap::parser::ValueSource::CommandLine)
@@ -743,6 +767,7 @@ pub fn parse_send_args(
 		),
 		None => None,
 	};
+	let excluded_outputs = parse_excluded_outputs(args.value_of("excluded_outputs"))?;
 
 	let slatepack_recipient: Option<ProvableAddress> = match args.value_of("slatepack_recipient") {
 		Some(s) => {
@@ -810,6 +835,21 @@ pub fn parse_send_args(
 		},
 		None => None,
 	};
+	let fixed_fee = args
+		.value_of("fixed_fee")
+		.map(|fee| {
+			mwc_core::core::amount_from_hr_string(fee).map_err(|e| {
+				ParseError::ArgumentError(format!("Invalid --fixed_fee amount in MWC: {}", e))
+			})
+		})
+		.transpose()?;
+	if let (Some(min), Some(fixed)) = (min_fee, fixed_fee) {
+		if fixed < min {
+			return Err(ParseError::ArgumentError(
+				"--fixed_fee must be at least --min_fee".to_owned(),
+			));
+		}
+	}
 
 	let slatepack_qr = args.is_present("slatepack_qr");
 
@@ -817,6 +857,10 @@ pub fn parse_send_args(
 		Err(ParseError::ArgumentError("minimum_confirmations_change_outputs may only be specified if exclude_change_outputs is set".to_string()))
 	} else {
 		Ok(command::SendArgs {
+			// --account already selects the active account for this CLI operation.
+			src_acct_name: None,
+			excluded_outputs,
+			fixed_fee,
 			amount: amount,
 			amount_includes_fee: amount_includes_fee,
 			use_max_amount: spend_max,
@@ -949,6 +993,7 @@ pub fn parse_finalize_args(
 		fluff: args.is_present("fluff"),
 		nopost: args.is_present("nopost"),
 		dest: args.value_of("dest").map(|s| s.to_string()),
+		excluded_outputs: parse_excluded_outputs(args.value_of("excluded_outputs"))?,
 	})
 }
 

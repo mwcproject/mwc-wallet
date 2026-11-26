@@ -201,7 +201,7 @@ fn late_lock_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwallet::Error
 			// Note we don't call `tx_lock_outputs` on the sender side here,
 			// as the outputs will only be locked during finalization
 
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 			println!("S3 SLATE: {:?}", slate);
 
 			// Now one input should be locked
@@ -393,7 +393,7 @@ fn late_lock_includes_fee_test_impl(test_dir: &str) -> Result<(), mwc_wallet_lib
 			);
 			slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			assert_eq!(slate.amount, amount - fee1);
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 			sender_api.post_tx(m, slate.tx_or_err().unwrap(), true)?;
 			Ok(())
 		},
@@ -468,7 +468,7 @@ fn late_lock_includes_fee_test_impl(test_dir: &str) -> Result<(), mwc_wallet_lib
 			fee2 = slate_i.fee;
 			assert_eq!(slate_i.amount, spendable2 - fee2);
 			slate = client2.send_tx_slate_direct("wallet1", &slate_i)?;
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 			sender_api.post_tx(m, slate.tx_or_err().unwrap(), true)?;
 			Ok(())
 		},
@@ -652,7 +652,7 @@ fn late_lock_bad_response_impl(
 			}
 
 			let slate_id = slate.id;
-			let res = sender_api.finalize_tx(m, None, &slate, true);
+			let res = sender_api.finalize_tx(m, None, &slate, true, None, None);
 			assert!(res.is_err(), "finalize must reject the crafted response");
 
 			// Wallet state must be untouched: everything is still spendable
@@ -688,7 +688,7 @@ fn late_lock_bad_response_impl(
 				);
 			}
 
-			let finalized = sender_api.finalize_tx(m, None, &valid_slate, true)?;
+			let finalized = sender_api.finalize_tx(m, None, &valid_slate, true, None, None)?;
 			assert_eq!(finalized.id, slate_id, "valid retry must succeed");
 			Ok(())
 		},

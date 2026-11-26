@@ -318,7 +318,7 @@ fn build_chain_for_tx_filtering(
 					let slate_i = sender_api.init_send_tx(m, None, &args, 1)?;
 					slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 					sender_api.tx_lock_outputs(m, None, &slate, None, 0)?;
-					slate = sender_api.finalize_tx(m, None, &slate, true)?;
+					slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 					Ok(())
 				},
 			)

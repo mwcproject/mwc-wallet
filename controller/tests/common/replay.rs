@@ -305,7 +305,7 @@ pub fn build_replay(
 		(&sender_mask).as_ref(),
 		None,
 		|api, m| {
-			let slate = api.finalize_tx(m, None, &slate_s2, true)?;
+			let slate = api.finalize_tx(m, None, &slate_s2, true, None, None)?;
 			api.post_tx(m, slate.tx_or_err()?, true)?;
 			Ok(slate)
 		},
@@ -370,7 +370,7 @@ pub fn build_replay(
 			let mut slate = api.init_send_tx(m, None, &args, 1)?;
 			slate = victim_client.send_tx_slate_direct("victim", &slate)?;
 			api.tx_lock_outputs(m, None, &slate, None, 0)?;
-			slate = api.finalize_tx(m, None, &slate, true)?;
+			slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 			api.post_tx(m, slate.tx_or_err()?, false)?;
 			Ok(())
 		},
@@ -425,7 +425,7 @@ pub fn build_replay(
 		Some(sender_wallet.clone()),
 		(&sender_mask).as_ref(),
 		None,
-		|api, m| Ok(api.finalize_tx(m, None, &replay_slate, true)),
+		|api, m| Ok(api.finalize_tx(m, None, &replay_slate, true, None, None)),
 	)?
 	.expect_err("online finalization must reject a replayed output");
 	// This attack reuses the mined kernel, which is rejected before the
@@ -460,6 +460,8 @@ pub fn build_replay(
 			false,
 			false,
 			true,
+			None,
+			None,
 		)?;
 		slate
 	};

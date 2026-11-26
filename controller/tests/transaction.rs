@@ -186,7 +186,7 @@ fn basic_transaction_api(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 			};
 			slate.tx_or_err_mut()?.body.sort(0)?;
 			assert!(matches!(
-				sender_api.finalize_tx(m, None, &slate, true),
+				sender_api.finalize_tx(m, None, &slate, true, None, None),
 				Err(LibwalletError::SlateValidation(message))
 					if message.contains("sender input feature mismatch")
 			));
@@ -201,7 +201,7 @@ fn basic_transaction_api(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 				.expect("tampered sender input must still be present")
 				.features = original_feature;
 			slate.tx_or_err_mut()?.body.sort(0)?;
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 
 			// Check we have a single kernel and that it is a Plain kernel (no lock_height).
 			// fees for 7 inputs, 2 outputs, 1 kernel (weight 52)  (2 * 4 + 1 - 7)*1m = 2m = 2000000
@@ -446,7 +446,7 @@ fn basic_transaction_api(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 			let slate_i = sender_api.init_send_tx(m, None, &args, 1)?;
 			slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			sender_api.tx_lock_outputs(m, None, &slate, None, 0)?;
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 			Ok(())
 		},
 	)?;
@@ -664,7 +664,7 @@ fn tx_rollback(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 			let slate_i = sender_api.init_send_tx(m, None, &args, 1)?;
 			slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			sender_api.tx_lock_outputs(m, None, &slate, None, 0)?;
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 			Ok(())
 		},
 	)?;

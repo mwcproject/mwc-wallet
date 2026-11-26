@@ -291,7 +291,7 @@ fn accounts_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error
 			let mut slate = api.init_send_tx(m, None, &args, 1)?;
 			slate = client1.send_tx_slate_direct("wallet2", &slate)?;
 			api.tx_lock_outputs(m, None, &slate, None, 0)?;
-			slate = api.finalize_tx(m, None, &slate, true)?;
+			slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 			api.post_tx(m, slate.tx_or_err()?, false)?;
 			Ok(())
 		},

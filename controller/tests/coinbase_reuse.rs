@@ -507,7 +507,7 @@ fn scan_older_coinbase_job(
 		let slate = api.init_send_tx(m, None, &args, 1)?;
 		let slate = client.send_tx_slate_direct("wallet", &slate)?;
 		api.tx_lock_outputs(m, None, &slate, None, 0)?;
-		let slate = api.finalize_tx(m, None, &slate, true)?;
+		let slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 		let tx = slate.tx_or_err()?.clone();
 		api.post_tx(m, &tx, false)?;
 		Ok(tx)

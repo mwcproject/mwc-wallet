@@ -51,7 +51,7 @@ pub fn build_send_tx<'a, T: ?Sized, C, K>(
 	keychain: &K,
 	slate: &mut Slate,
 	min_fee: &Option<u64>,
-	fixed_fee: Option<u64>, // Max fee to limit fee for late_lock case
+	fixed_fee: Option<u64>, // Exact fee for an approved quote or a late-lock slate
 	minimum_confirmations: u64,
 	max_outputs: usize,
 	change_outputs: usize,
@@ -727,7 +727,7 @@ fn calc_fees(
 	input_num: usize,
 	output_num: usize,
 	min_fee: &Option<u64>,
-	fixed_fee: &Option<u64>, // Max fee to limit fee for late_lock case
+	fixed_fee: &Option<u64>, // Exact fee for an approved quote or a late-lock slate
 ) -> Result<u64, Error> {
 	let mut fee = tx_fee(context_id, input_num, output_num, 1)?;
 	if let Some(min_fee) = min_fee {
@@ -736,8 +736,8 @@ fn calc_fees(
 	if let Some(fixed_fee) = fixed_fee {
 		if fee > *fixed_fee {
 			return Err(Error::Fee(format!(
-				"Unable to finalize transaction with already locked fee {}. Please cancel transaction and retry, or use more outputs to reduce the fee.",
-				fixed_fee
+				"Unable to construct transaction at the fixed fee {} (required fee {}). Please retry with more spendable inputs or start a new transaction.",
+				fixed_fee, fee
 			)));
 		}
 		fee = *fixed_fee;
@@ -753,7 +753,7 @@ pub fn select_send_tx<'a, T: ?Sized, C, K, B>(
 	amount: u64,
 	amount_includes_fee: bool,
 	min_fee: &Option<u64>,
-	fixed_fee: Option<u64>, // Max fee to limit fee for late_lock case
+	fixed_fee: Option<u64>, // Exact fee for an approved quote or a late-lock slate
 	current_height: u64,
 	minimum_confirmations: u64,
 	max_outputs: usize,
@@ -828,7 +828,7 @@ fn calculate_optimal_min_optputs(
 	}
 }
 
-fn sum_output_values(coins: &[OutputData]) -> Result<u64, Error> {
+pub(crate) fn sum_output_values(coins: &[OutputData]) -> Result<u64, Error> {
 	coins.iter().try_fold(0u64, |sum, coin| {
 		sum.checked_add(coin.value).ok_or_else(|| {
 			Error::DataOverflow(format!(
@@ -846,7 +846,7 @@ pub fn select_coins_and_fee<'a, T: ?Sized, C, K>(
 	amount: u64,
 	amount_includes_fee: bool,
 	min_fee: &Option<u64>,
-	fixed_fee: Option<u64>, // Max fee to limit fee for late_lock case
+	fixed_fee: Option<u64>, // Exact fee for an approved quote or a late-lock slate
 	current_height: u64,
 	minimum_confirmations: u64,
 	max_outputs: usize,
@@ -957,7 +957,8 @@ where
 		)]
 		let max_inputs = max_outputs - num_outputs;
 
-		// Here fixed fee ignored with purpose, it is not a case here, fixed can be broken
+		// Recalculate the first change-selection target. Enforce the fixed fee
+		// after selecting inputs that can support the additional change outputs.
 		amount_with_fee = match amount_includes_fee {
 			true => amount,
 			false => {

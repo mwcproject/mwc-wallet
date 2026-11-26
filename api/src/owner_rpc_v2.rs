@@ -3551,7 +3551,7 @@ where
 		// with get_stored_tx and submit it with post_tx. If deleting the context fails,
 		// finalization returns an error. The saved nonce binding prevents a retry from
 		// using the same nonce to sign a different transaction.
-		let out_slate = Owner::finalize_tx(self, None, None, &slate_from, true)?;
+		let out_slate = Owner::finalize_tx(self, None, None, &slate_from, true, None, None)?;
 
 		let vslate = Owner::encrypt_slate(
 			&self,
@@ -4112,6 +4112,8 @@ pub fn run_doctest_owner(
 				true,
 				true,
 				true,
+				None,
+				None,
 			)
 			.unwrap()
 			.0;

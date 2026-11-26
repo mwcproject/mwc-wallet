@@ -759,6 +759,36 @@ fn process_request(input: String) -> Result<Value, String> {
 			foreign::set_receive_account(context_id, account);
 			json!({})
 		}
+		"estimate" => {
+			let context_id: u32 = get_param(&params, "context_id")?;
+			let mut args: mwc_wallet_libwallet::InitTxArgs = get_param(&params, "send_args")?;
+			// This endpoint cannot dispatch transport operations or save a context.
+			args.send_args = None;
+			args.estimate_only = Some(true);
+			args.fixed_fee = None;
+			let api = Owner::new(context_id, get_wallet_instance(context_id)?, None)
+				.map_err(|e| e.to_string())?;
+			let slate = api
+				.init_send_tx(None, None, &args, 1)
+				.map_err(|e| e.to_string())?;
+			let includes_fee = args.use_max_amount || args.amount_includes_fee.unwrap_or(false);
+			let amount = if args.use_max_amount {
+				slate.amount
+			} else {
+				args.amount
+			};
+			let recipient_amount = if includes_fee {
+				amount
+					.checked_sub(slate.fee)
+					.ok_or("Amount cannot cover transaction fee")?
+			} else {
+				amount
+			};
+			let total_debit = recipient_amount
+				.checked_add(slate.fee)
+				.ok_or("Transaction amount overflow")?;
+			json!({"recipient_amount": recipient_amount, "fee": slate.fee, "total_debit": total_debit})
+		}
 		"send" => {
 			let context_id: u32 = get_param(&params, "context_id")?;
 			let wallet = get_wallet_instance(context_id)?;
@@ -865,7 +895,9 @@ fn process_request(input: String) -> Result<Value, String> {
 			let fluff: Option<bool> = get_option_param(&params, "fluff")?;
 			let nopost: Option<bool> = get_option_param(&params, "nopost")?;
 
-			finalize(context_id, slatepack, fluff, nopost)?;
+			let excluded_outputs =
+				get_option_param(&params, "excluded_outputs")?.unwrap_or_default();
+			finalize(context_id, slatepack, fluff, nopost, excluded_outputs)?;
 			json!({})
 		}
 		"account_balances" => {

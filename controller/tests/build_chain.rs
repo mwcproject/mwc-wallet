@@ -146,7 +146,7 @@ fn build_chain(test_dir: &str, block_height: usize) -> Result<(), mwc_wallet_lib
 					sender_api
 						.tx_lock_outputs(m, None, &slate, None, 0)
 						.unwrap();
-					slate = sender_api.finalize_tx(m, None, &slate, true)?;
+					slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 					Ok(())
 				},
 			)

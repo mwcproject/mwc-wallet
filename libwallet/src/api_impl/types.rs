@@ -65,10 +65,20 @@ pub struct Amount(#[serde(with = "secp_ser::string_or_u64")] pub u64);
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(crate = "serde")]
 pub struct InitTxArgs {
+	/// Spend all eligible inputs from the requested account, including the fee.
+	#[serde(default)]
+	pub use_max_amount: bool,
+	/// Commitments forbidden by the initiating application, regardless of maturity.
+	#[serde(default)]
+	pub excluded_outputs: HashSet<String>,
+	/// Exact fee approved from an estimate. None lets selection calculate the fee.
+	/// Uses the same fixed-fee selection policy as late-lock finalization.
+	#[serde(default)]
+	pub fixed_fee: Option<u64>,
 	/// The human readable account name from which to draw outputs
 	/// for the transaction, overriding whatever the active account is as set via the
 	/// [`set_active_account`](../mwc_wallet_api/owner/struct.Owner.html#method.set_active_account) method.
-	///
+	/// If omitted, use the active account. An unknown name is rejected.
 	#[serde(default)]
 	pub src_acct_name: Option<String>,
 	#[serde(with = "secp_ser::string_or_u64")]
@@ -172,6 +182,9 @@ pub struct InitTxArgs {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(crate = "serde")]
 pub struct LateLockArgs {
+	/// Keep exclusions across restart and delayed input selection.
+	#[serde(default)]
+	pub excluded_outputs: HashSet<String>,
 	/// Minimum confirmations required for selected inputs.
 	#[serde(with = "secp_ser::string_or_u64")]
 	#[serde(default = "InitTxArgs::default_minimum_confirmations")]
@@ -212,6 +225,7 @@ pub struct LateLockArgs {
 impl From<&InitTxArgs> for LateLockArgs {
 	fn from(args: &InitTxArgs) -> Self {
 		Self {
+			excluded_outputs: args.excluded_outputs.clone(),
 			minimum_confirmations: args.minimum_confirmations,
 			max_outputs: args.max_outputs,
 			num_change_outputs: args.num_change_outputs,
@@ -255,6 +269,9 @@ pub struct InitTxSendArgs {
 impl Default for InitTxArgs {
 	fn default() -> InitTxArgs {
 		InitTxArgs {
+			use_max_amount: false,
+			excluded_outputs: HashSet::new(),
+			fixed_fee: None,
 			src_acct_name: None,
 			amount: 0,
 			amount_includes_fee: None,

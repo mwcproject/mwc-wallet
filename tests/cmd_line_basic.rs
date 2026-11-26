@@ -189,7 +189,34 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 	let arg_vec = vec!["mwc-wallet", "-p", "password1", "-a", "mining", "info"];
 	execute_command(&app, test_dir, "wallet1", &client1, arg_vec)?;
 
-	// try a file exchange
+	// Exercise the CLI constraints through a complete late-lock exchange. Use
+	// --account to select the funded account, exclude all but its oldest output,
+	// and preserve the explicitly approved fee.
+	let (excluded_outputs, all_outputs) = controller::owner_single_use(
+		Some(wallet1.clone()),
+		mask1,
+		None,
+		|api, m| {
+			let (_, _, outputs) = api.retrieve_outputs(m, false, true, None)?;
+			let oldest = outputs.iter().min_by_key(|o| o.output.height).unwrap();
+			let excluded = outputs
+				.iter()
+				.filter(|o| o.output.key_id != oldest.output.key_id)
+				.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
+				.collect::<Vec<_>>()
+				.join(",");
+			let all = outputs
+				.iter()
+				.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
+				.collect::<Vec<_>>()
+				.join(",");
+			Ok((excluded, all))
+		},
+	)?;
+	let fixed_fee = mwc_wallet_util::mwc_core::core::amount_to_hr_string(
+		mwc_wallet_util::mwc_core::libtx::tx_fee(0, 1, 2, 1)?,
+		false,
+	);
 	let out_file_name = format!("{}/out_tx", test_dir);
 
 	let arg_vec = vec![
@@ -205,6 +232,11 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 		out_file_name.as_str(),
 		"-g",
 		very_long_message,
+		"--excluded_outputs",
+		&excluded_outputs,
+		"--fixed_fee",
+		&fixed_fee,
+		"--late-lock",
 		"0.3", // mwc: "10"
 	];
 	execute_command(&app, test_dir, "wallet1", &client1, arg_vec)?;
@@ -239,6 +271,21 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 		duplicate_error
 	);
 	assert_eq!(std::fs::read(&out_file_name).unwrap(), first_response);
+	// Excluding the remaining input must reject finalization without posting.
+	// Retrying with that input permitted must complete the original transaction.
+	assert!(
+		execute_command(
+			&app,
+			test_dir,
+			"wallet1",
+			&client1,
+			vec![
+				"mwc-wallet", "-a", "mining", "-p", "password1", "finalize",
+				"-f", &out_file_name, "--nopost", "--excluded_outputs", &all_outputs,
+			],
+		).is_err()
+	);
+	assert!(tx_pool.lock().is_empty());
 	let arg_vec = vec![
 		"mwc-wallet",
 		"-a",
@@ -248,6 +295,8 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 		"finalize",
 		"-f",
 		&out_file_name,
+		"--excluded_outputs",
+		&excluded_outputs,
 	];
 	execute_command(&app, test_dir, "wallet1", &client1, arg_vec)?;
 	// apply posted tx

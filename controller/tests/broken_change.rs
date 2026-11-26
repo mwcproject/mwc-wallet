@@ -109,7 +109,7 @@ fn broken_change_test_impl(
 				slate = api.init_send_tx(m, None, &args, 1)?;
 				slate = client1.send_tx_slate_direct("wallet2", &slate)?;
 				api.tx_lock_outputs(m, None, &slate, None, 0)?;
-				slate = api.finalize_tx(m, None, &slate, true)?;
+				slate = api.finalize_tx(m, None, &slate, true, None, None)?;
 				assert!(slate.tx.clone().unwrap().body.inputs.len() == inputs_num);
 				assert!(slate.tx.clone().unwrap().body.outputs.len() == expected_outputs);
 				api.post_tx(m, slate.tx_or_err()?, false)?;

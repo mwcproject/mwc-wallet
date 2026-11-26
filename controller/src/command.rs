@@ -591,6 +591,12 @@ where
 #[derive(Serialize, Deserialize)]
 #[serde(crate = "serde")]
 pub struct SendArgs {
+	#[serde(default)]
+	pub src_acct_name: Option<String>,
+	#[serde(default)]
+	pub excluded_outputs: HashSet<String>,
+	#[serde(default)]
+	pub fixed_fee: Option<u64>,
 	pub amount: u64,
 	pub amount_includes_fee: bool,
 	pub use_max_amount: bool,
@@ -650,24 +656,7 @@ where
 	C: NodeClient + 'static,
 	K: Keychain + 'static,
 {
-	let mut amount = args.amount;
-	if args.use_max_amount {
-		controller::owner_single_use(None, keychain_mask, Some(owner_api), |api, m| {
-			let (validated, wallet_info) =
-				api.retrieve_summary_info(m, true, args.minimum_confirmations)?;
-			// The API permits Ok(false) when a requested refresh cannot validate
-			// against the node. Never derive the maximum
-			// send amount from unvalidated, potentially stale wallet state.
-			if !validated {
-				return Err(Error::GenericError(
-					"Unable to validate wallet state against the node, cannot compute the maximum spendable amount"
-						.to_string(),
-				));
-			}
-			amount = wallet_info.amount_currently_spendable;
-			Ok(())
-		})?;
-	};
+	let amount = args.amount;
 
 	let wallet_inst = owner_api.wallet_inst.clone();
 
@@ -676,9 +665,13 @@ where
 			let mut res_tx_uuid: Option<Uuid> = None;
 			if args.estimate_selection_strategies {
 				let mut strategies: Vec<(&str, u64, u64)> = Vec::new();
+				let mut estimated_amount = amount;
 				for strategy in vec!["smallest", "all"] {
 					let init_args = InitTxArgs {
-						src_acct_name: None,
+						src_acct_name: args.src_acct_name.clone(),
+						use_max_amount: args.use_max_amount,
+						excluded_outputs: args.excluded_outputs.clone(),
+						fixed_fee: args.fixed_fee,
 						amount: amount,
 						amount_includes_fee: Some(args.amount_includes_fee),
 						minimum_confirmations: args.minimum_confirmations,
@@ -695,14 +688,20 @@ where
 						..Default::default()
 					};
 					let slate = api.init_send_tx(m, None, &init_args, 1)?;
+					if args.use_max_amount {
+						estimated_amount = slate.amount;
+					}
 					strategies.push((strategy, slate.amount, slate.fee));
 				}
-				display::estimate(amount, strategies, dark_scheme);
+				display::estimate(estimated_amount, strategies, dark_scheme);
 			} else {
 				// dp_proof is used for MQS message exchange. Sisne MQS has both addresses, proof can be generated for avery transaction
 				let do_proof = args.payment_proof_address.is_some();
 				let mut init_args = InitTxArgs {
-					src_acct_name: None,
+					src_acct_name: args.src_acct_name.clone(),
+					use_max_amount: args.use_max_amount,
+					excluded_outputs: args.excluded_outputs.clone(),
+					fixed_fee: args.fixed_fee,
 					amount: amount,
 					amount_includes_fee: Some(args.amount_includes_fee),
 					minimum_confirmations: args.minimum_confirmations,
@@ -811,7 +810,7 @@ where
 					Ok(s) => {
 						info!(
 							"Tx created: {} mwc to {} (strategy '{}')",
-							core::amount_to_hr_string(amount, false),
+							core::amount_to_hr_string(s.amount, false),
 							args.dest,
 							args.selection_strategy,
 						);
@@ -1048,7 +1047,7 @@ where
 					}
 				}
 
-				slate = api.finalize_tx(m, Some(&mut tx_session), &slate, do_proof)?;
+				slate = api.finalize_tx(m, Some(&mut tx_session), &slate, do_proof, None, None)?;
 				tx_session.validate_tx_log_entry_size()?;
 				tx_receive_session.validate_tx_log_entry_size()?;
 
@@ -1849,6 +1848,8 @@ pub struct FinalizeArgs {
 	pub fluff: bool,
 	pub nopost: bool,
 	pub dest: Option<String>,
+	/// Additional exclusions when selecting inputs for a late-lock send.
+	pub excluded_outputs: HashSet<String>,
 	// Finalize can't show slatepack because it is too large
 	// pub slatepack_qr: bool,
 }
@@ -2008,7 +2009,7 @@ where
 					e
 				)));
 			}
-			slate = api.finalize_tx_with_output_version(
+			slate = api.finalize_tx(
 				m,
 				None,
 				&slate,
@@ -2018,6 +2019,7 @@ where
 				} else {
 					None
 				},
+				Some(&args.excluded_outputs),
 			)?;
 			Ok(())
 		})?;

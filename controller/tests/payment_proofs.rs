@@ -163,15 +163,16 @@ fn payment_proofs_test_impl(
 						.collect::<Vec<_>>(),
 					vec![1, 0]
 				);
-				sender_api.finalize_tx_with_output_version(
+				sender_api.finalize_tx(
 					m,
 					None,
 					&slate,
 					true,
 					Some(SlateVersion::V3),
+					None,
 				)?
 			} else {
-				sender_api.finalize_tx(m, None, &slate, true)?
+				sender_api.finalize_tx(m, None, &slate, true, None, None)?
 			};
 			sender_api.post_tx(m, slate.tx_or_err()?, true)?;
 			Ok(())
@@ -331,7 +332,7 @@ fn payment_proofs_test_impl(
 				ProofInsertResult::Inserted
 			);
 
-			compact_slate = sender_api.finalize_tx(m, None, &compact_slate, true)?;
+			compact_slate = sender_api.finalize_tx(m, None, &compact_slate, true, None, None)?;
 			let stored_proof =
 				sender_api.get_stored_tx_proof(None, None, Some(compact_slate.id))?;
 			assert_eq!(stored_proof.version.as_deref(), Some("version2"));
@@ -459,7 +460,7 @@ fn payment_proofs_tor_test_impl(test_dir: &str) -> Result<(), mwc_wallet_control
 			let slate_i = sender_api.init_send_tx(m, None, &args, 1)?;
 			slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			sender_api.tx_lock_outputs(m, None, &slate, None, 0)?;
-			slate = sender_api.finalize_tx(m, None, &slate, true)?;
+			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
 			sender_api.post_tx(m, slate.tx_or_err()?, true)?;
 			Ok(())
 		},
@@ -637,7 +638,7 @@ fn payment_proof_enforced_test_impl(test_dir: &str) -> Result<(), mwc_wallet_con
 
 			// Malicious peer: remove the requested proof altogether
 			slate.payment_proof = None;
-			let res = sender_api.finalize_tx(m, None, &slate, true);
+			let res = sender_api.finalize_tx(m, None, &slate, true, None, None);
 			assert!(res.is_err());
 			assert!(
 				format!("{}", res.unwrap_err()).contains("Expected Payment Proof"),
@@ -716,7 +717,7 @@ fn payment_proof_enforced_test_impl(test_dir: &str) -> Result<(), mwc_wallet_con
 			let slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			sender_api.tx_lock_outputs(m, None, &slate, None, 0)?;
 
-			let res = sender_api.finalize_tx(m, None, &slate, true);
+			let res = sender_api.finalize_tx(m, None, &slate, true, None, None);
 			assert!(res.is_err());
 			assert!(
 				format!("{}", res.unwrap_err())

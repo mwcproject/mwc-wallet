@@ -204,6 +204,7 @@ fn invoice_slatepack_size_impl(test_dir: &str) -> Result<(), mwc_wallet_controll
 				fluff: false,
 				nopost: false,
 				dest: None,
+				excluded_outputs: Default::default(),
 			},
 			true,
 		)

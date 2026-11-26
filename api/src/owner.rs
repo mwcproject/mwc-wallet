@@ -20,6 +20,7 @@ use mwc_wallet_util::mwc_crates::chrono::prelude::*;
 use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
+use std::collections::HashSet;
 use std::path::Path;
 
 use mwc_wallet_config::{MQSConfig, WalletConfig};
@@ -893,6 +894,8 @@ where
 								#[cfg(feature = "test-support")]
 								self.doctest_mode,
 								args.payment_proof_recipient_address.is_some(),
+								None,
+								None,
 							)?;
 							slate_res
 						}
@@ -1228,6 +1231,10 @@ where
 	/// * `slate` - The transaction [`Slate`](../mwc_wallet_libwallet/slate/struct.Slate.html). All
 	/// participants must have filled in both rounds, and the sender should have locked their
 	/// outputs (via the [`tx_lock_outputs`](struct.Owner.html#method.tx_lock_outputs) function).
+	/// * `output_version` - Optional response format. Its size budget is checked before
+	/// committing late locks or consuming the signing context.
+	/// * `current_exclusions` - Optional output commitments to exclude from late-lock
+	/// selection, in addition to exclusions saved when the send was initiated.
 	///
 	/// # Returns
 	/// * ``Ok([`slate`](../mwc_wallet_libwallet/slate/struct.Slate.html))` if successful,
@@ -1265,29 +1272,18 @@ where
 	///		//
 	///		// Retrieve slate back from recipient
 	///		//
-	///		let res = api_owner.finalize_tx(None, None, &slate, true);
+	///		let res = api_owner.finalize_tx(None, None, &slate, true, None, None);
 	/// }
 	/// ```
 
 	pub fn finalize_tx(
 		&self,
 		keychain_mask: Option<&SecretKey>,
-		tx_session: Option<&mut TxSession>,
-		slate: &Slate,
-		do_proof: bool,
-	) -> Result<Slate, Error> {
-		self.finalize_tx_with_output_version(keychain_mask, tx_session, slate, do_proof, None)
-	}
-
-	/// Finalize for the specified response format, checking the SP size budget
-	/// before committing late locks or consuming the signing context.
-	pub fn finalize_tx_with_output_version(
-		&self,
-		keychain_mask: Option<&SecretKey>,
 		mut tx_session: Option<&mut TxSession>,
 		slate: &Slate,
 		do_proof: bool,
 		output_version: Option<SlateVersion>,
+		current_exclusions: Option<&HashSet<String>>,
 	) -> Result<Slate, Error> {
 		// Using it as a global lock for the API
 		// Without usage it still works until the end of the block
@@ -1295,7 +1291,7 @@ where
 
 		let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 		wallet_lock!(self.wallet_inst, w);
-		let (slate_res, _context) = owner::finalize_tx_with_output_version(
+		let (slate_res, _context) = owner::finalize_tx(
 			&mut **w,
 			&mut secp,
 			keychain_mask,
@@ -1306,6 +1302,7 @@ where
 			self.doctest_mode,
 			do_proof,
 			output_version,
+			current_exclusions,
 		)?;
 
 		Ok(slate_res)
@@ -1359,7 +1356,7 @@ where
 	///		//
 	///		// Retrieve slate back from recipient
 	///		//
-	///		let res = api_owner.finalize_tx(None, None, &slate, false);
+	///		let res = api_owner.finalize_tx(None, None, &slate, false, None, None);
 	///		let res = api_owner.post_tx(None, slate.tx_or_err().unwrap(), true);
 	/// }
 	/// ```

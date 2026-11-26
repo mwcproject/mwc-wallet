@@ -413,14 +413,14 @@ where
 		));
 	}
 
-	// we're just going to run a selection to get the potential fee,
-	// but this won't be locked
+	// Select for the approved fee, when supplied, without locking inputs yet.
+	// Finalization repeats this policy using the fee saved in the context.
 	let (coins, total, amount, fee) = selection::select_coins_and_fee(
 		wallet,
 		init_tx_args.amount,
 		init_tx_args.amount_includes_fee.unwrap_or(false),
 		&init_tx_args.min_fee,
-		None,
+		init_tx_args.fixed_fee,
 		current_height,
 		init_tx_args.minimum_confirmations,
 		init_tx_args.max_outputs,
