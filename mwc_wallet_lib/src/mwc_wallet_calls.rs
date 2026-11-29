@@ -457,7 +457,11 @@ fn process_request(input: String) -> Result<Value, String> {
 			let wallet = get_wallet_instance(context_id)?;
 			wallet_lock!(wallet, w);
 			let data_file_dir = w.get_data_file_dir();
-			let valid = WalletSeed::from_file(data_file_dir, password.into()).is_ok();
+			let valid = match WalletSeed::from_file(data_file_dir, password.into()) {
+				Ok(_) => true,
+				Err(mwc_wallet_impls::Error::WalletSeedAuthentication) => false,
+				Err(e) => return Err(format!("Unable to check wallet password: {}", e)),
+			};
 			json!({
 				"valid" : valid,
 			})
@@ -1286,12 +1290,16 @@ pub(crate) fn call_mwc_wallet_request(input: String) -> String {
 #[cfg(test)]
 mod tests {
 	use super::{
-		LIB_CALLBACKS, ReceiveData, clean_receive_callback, get_wallet_tor_config, process_request,
+		CallbackNodeClient, LIB_CALLBACKS, ReceiveData, WalletSeed, call_mwc_wallet_request,
+		clean_receive_callback, create_wallet_instance, get_wallet_tor_config, process_request,
 	};
 	use mwc_wallet_config::GlobalWalletConfigMembers;
 	use mwc_wallet_util::mwc_crates::libc;
+	use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_wallet_util::mwc_crates::serde_json::{self, json};
+	use mwc_wallet_util::mwc_crates::tempfile::TempDir;
 	use mwc_wallet_util::mwc_p2p::TorConfig;
+	use std::fs;
 	use std::ptr;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use std::sync::{Condvar, LazyLock, Mutex};
@@ -1302,6 +1310,95 @@ mod tests {
 
 	static CALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
 	static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+	#[test]
+	fn password_check_preserves_seed_errors() {
+		for password in ["synthetic password", ""] {
+			let directory = TempDir::new().unwrap();
+			let seed_directory = directory.path().join("wallet");
+			let mut config = GlobalWalletConfigMembers::default();
+			config.wallet.data_file_dir = directory.path().to_str().unwrap().to_owned();
+			config.wallet.wallet_data_dir = Some("wallet".to_owned());
+			WalletSeed::init_file(
+				seed_directory.to_str().unwrap(),
+				32,
+				Some(WalletSeed::from_bytes(&[0x42; 32]).to_mnemonic().unwrap()),
+				password.into(),
+				false,
+				#[cfg(feature = "test-support")]
+				false,
+			)
+			.unwrap();
+			let initialized = process_request(
+				json!({ "method": "init_wallet", "params": { "config": config } }).to_string(),
+			)
+			.unwrap();
+			let context_id = serde_json::from_value(initialized["context_id"].clone()).unwrap();
+			// No callback is registered: these operations must stay entirely offline.
+			let wallet = create_wallet_instance(
+				context_id,
+				CallbackNodeClient::new(context_id, "password_check_offline_test".to_owned()),
+				&config.wallet,
+			)
+			.unwrap();
+			wallet
+				.lock()
+				.lc_provider()
+				.unwrap()
+				.open_wallet(
+					&Secp256k1::with_caps(ContextFlag::Commit).unwrap(),
+					None,
+					password.into(),
+					false,
+					#[cfg(feature = "test-support")]
+					false,
+					Some("wallet"),
+				)
+				.unwrap();
+			let check = |password: &str| -> serde_json::Value {
+				serde_json::from_str(&call_mwc_wallet_request(
+					json!({
+						"method": "validate_password",
+						"params": { "context_id": context_id, "password": password }
+					})
+					.to_string(),
+				))
+				.unwrap()
+			};
+			let accepted = check(password);
+			let rejected = check("different synthetic password");
+			let seed_path = seed_directory.join("wallet.seed");
+			let unavailable_path = seed_directory.join("wallet.seed.unavailable");
+			fs::rename(&seed_path, &unavailable_path).unwrap();
+			let unavailable = check(password);
+			fs::rename(&unavailable_path, &seed_path).unwrap();
+			let recovered = check(password);
+			drop(wallet);
+			process_request(
+				json!({ "method": "release_wallet", "params": { "context_id": context_id } })
+					.to_string(),
+			)
+			.unwrap();
+
+			assert_eq!(
+				accepted,
+				json!({ "success": true, "result": { "valid": true } })
+			);
+			assert_eq!(
+				rejected,
+				json!({ "success": true, "result": { "valid": false } })
+			);
+			assert_eq!(unavailable["success"], false);
+			assert!(
+				unavailable["error"]
+					.as_str()
+					.unwrap()
+					.contains("Unable to check wallet password")
+			);
+			assert!(unavailable.get("result").is_none());
+			assert_eq!(recovered, accepted);
+		}
+	}
 
 	#[test]
 	fn library_tor_operations_preserve_initialized_connection_settings() {

@@ -72,6 +72,10 @@ pub enum Error {
 	#[error("Wallet doesn't exist at {0}. {1}")]
 	WalletDoesntExist(String, String),
 
+	/// Seed authentication failed: wrong password or unauthentic ciphertext.
+	#[error("Unable to authenticate wallet seed (check password)")]
+	WalletSeedAuthentication,
+
 	/// Enc/Decryption Error
 	#[error("Enc/Decryption error (check password?), {0}")]
 	Encryption(String),

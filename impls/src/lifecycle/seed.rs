@@ -682,7 +682,7 @@ impl EncryptedWalletSeed {
 		drop(key);
 		opening_key
 			.decrypt_in_place((&n).into(), &[], &mut *encrypted_seed)
-			.map_err(|e| Error::Encryption(format!("Open in place error, {}", e)))?;
+			.map_err(|_| Error::WalletSeedAuthentication)?;
 		drop(opening_key);
 
 		// Move the plaintext buffer into the seed instead of copying it,
@@ -789,12 +789,15 @@ mod tests {
 
 		// Wrong password
 		let decrypted_wallet_seed = enc_wallet_seed.decrypt("");
-		assert!(decrypted_wallet_seed.is_err());
+		assert!(matches!(
+			decrypted_wallet_seed,
+			Err(Error::WalletSeedAuthentication)
+		));
 
 		// Wrong nonce
 		enc_wallet_seed.nonce = "wrongnonce".to_owned();
 		let decrypted_wallet_seed = enc_wallet_seed.decrypt(&password);
-		assert!(decrypted_wallet_seed.is_err());
+		assert!(matches!(decrypted_wallet_seed, Err(Error::Encryption(_))));
 	}
 
 	#[test]
