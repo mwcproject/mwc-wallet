@@ -1187,16 +1187,10 @@ fn process_request(input: String) -> Result<Value, String> {
 		"request_receiver_proof_address" => {
 			let context_id: u32 = get_param(&params, "context_id")?;
 			let wallet_url: String = get_param(&params, "url")?;
-			let apisecret: Option<String> = get_option_param(&params, "apisecret")?;
 
-			let http_sender = HttpDataSender::plain_http(
-				context_id,
-				&wallet_url,
-				apisecret
-					.as_ref()
-					.map(|s| Arc::new(Zeroizing::new(s.clone()))),
-			)
-			.map_err(|e| format!("Unable to build http client, {}", e))?;
+			// Public proof-address lookup; omit HTTP Basic authentication entirely.
+			let http_sender = HttpDataSender::plain_http(context_id, &wallet_url, None)
+				.map_err(|e| format!("Unable to build http client, {}", e))?;
 			let proof_address = http_sender
 				.check_receiver_proof_address(None)
 				.map_err(|e| format!("Reciever address check is failed, {}", e))?;

@@ -795,11 +795,11 @@ that was set with 'switch_receive_account'
 - Params:
   - `context_id` (required): `u32`
   - `url` (required): `string` - Request proof address of peer through http(s) connection. 
-  - `apisecret` (optional): `string` - recipient wallet api secret if it is set (normally it is not set and not needed) 
 - Result:
   - `{ "proof_address": "..." }`
 - Notes:
   - Request HTTP wallet for a proof address. Expected that a Slatepack address will be returned.
+  - This public lookup sends no HTTP Authorization header and does not support an API secret.
 
 ### 53) `zip_file`
 
