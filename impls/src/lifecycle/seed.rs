@@ -516,9 +516,6 @@ const ARGON2ID_MAX_T_COST: u32 = 3;
 const ARGON2ID_MAX_P_COST: u32 = 4;
 /// PBKDF2 iteration count used by legacy seed files
 const LEGACY_PBKDF2_ITERATIONS: u32 = 100;
-/// Largest PBKDF2 iteration count accepted from a seed file's
-/// `kdf_iterations` field. It is the only count ever written there.
-const MAX_RECORDED_PBKDF2_ITERATIONS: u32 = 210_000;
 
 /// KDF parameters used to derive the seed encryption key from the password.
 /// Stored in the seed file so the work factor can be raised without
@@ -591,11 +588,6 @@ pub struct EncryptedWalletSeed {
 	/// with 100 iterations
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	kdf: Option<KdfParams>,
-	/// PBKDF2-HMAC-SHA512 iteration count, recorded by some seed files that
-	/// predate `kdf`. Read for compatibility only and never written; such
-	/// files are legacy and are migrated to Argon2id when opened.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	kdf_iterations: Option<u32>,
 }
 
 impl EncryptedWalletSeed {
@@ -624,12 +616,7 @@ impl EncryptedWalletSeed {
 		SysRng.try_fill_bytes(&mut nonce).map_err(|e| {
 			Error::GenericError(format!("Unable to generate wallet seed nonce, {}", e))
 		})?;
-		let key = Self::derive_key(
-			&salt,
-			password.as_bytes(),
-			kdf.as_ref(),
-			LEGACY_PBKDF2_ITERATIONS,
-		)?;
+		let key = Self::derive_key(&salt, password.as_bytes(), kdf.as_ref())?;
 		let mut enc_bytes = Zeroizing::new(seed.0.to_vec());
 		let sealing_key = ChaCha20Poly1305::new((&*key).into());
 		drop(key);
@@ -643,7 +630,6 @@ impl EncryptedWalletSeed {
 			salt: salt.to_hex(),
 			nonce: nonce.to_hex(),
 			kdf,
-			kdf_iterations: None,
 		})
 	}
 
@@ -653,33 +639,19 @@ impl EncryptedWalletSeed {
 		self.kdf.is_none()
 	}
 
-	/// PBKDF2 iteration count of a legacy seed file: the recorded count if
-	/// there is one, otherwise 100.
-	fn legacy_pbkdf2_iterations(&self) -> Result<u32, Error> {
-		match self.kdf_iterations {
-			None => Ok(LEGACY_PBKDF2_ITERATIONS),
-			Some(n) if n >= 1 && n <= MAX_RECORDED_PBKDF2_ITERATIONS => Ok(n),
-			Some(n) => Err(Error::Encryption(format!(
-				"Wallet seed PBKDF2 iteration count {} is outside the supported range 1 to {}",
-				n, MAX_RECORDED_PBKDF2_ITERATIONS
-			))),
-		}
-	}
-
 	/// Derive the seed encryption key from the password. `kdf == None`
-	/// means a legacy seed file (PBKDF2-HMAC-SHA512 with `pbkdf2_iterations`).
+	/// means a legacy seed file (PBKDF2-HMAC-SHA512, 100 iterations).
 	fn derive_key(
 		salt: &[u8],
 		password: &[u8],
 		kdf: Option<&KdfParams>,
-		pbkdf2_iterations: u32,
 	) -> Result<Zeroizing<[u8; 32]>, Error> {
 		let mut key = Zeroizing::new([0u8; 32]);
 		match kdf {
 			None => {
 				pbkdf2::derive(
 					ring::pbkdf2::PBKDF2_HMAC_SHA512,
-					NonZeroU32::new(pbkdf2_iterations).ok_or_else(|| {
+					NonZeroU32::new(LEGACY_PBKDF2_ITERATIONS).ok_or_else(|| {
 						Error::Encryption("PBKDF2 iteration count must be non-zero".to_string())
 					})?,
 					salt,
@@ -726,17 +698,7 @@ impl EncryptedWalletSeed {
 		let nonce = mwc_util::from_hex(&self.nonce)
 			.map_err(|e| Error::Encryption(format!("Failed to convert nonce HEX, {}", e)))?;
 
-		if self.kdf.is_some() && self.kdf_iterations.is_some() {
-			return Err(Error::Encryption(
-				"Wallet seed file records both Argon2id and PBKDF2 parameters".to_string(),
-			));
-		}
-		let key = Self::derive_key(
-			&salt,
-			password.as_bytes(),
-			self.kdf.as_ref(),
-			self.legacy_pbkdf2_iterations()?,
-		)?;
+		let key = Self::derive_key(&salt, password.as_bytes(), self.kdf.as_ref())?;
 
 		let n: [u8; 12] = nonce.try_into().map_err(|_| {
 			Error::Encryption("Wallet seed nonce must contain exactly 12 bytes".to_string())
@@ -832,7 +794,6 @@ mod tests {
 			b"0123456789abcdef",
 			b"dependency-upgrade-fixture",
 			Some(&KdfParams::current()),
-			LEGACY_PBKDF2_ITERATIONS,
 		)
 		.unwrap();
 		assert_eq!(
@@ -915,7 +876,6 @@ mod tests {
 				salt: "00".repeat(16),
 				nonce: "00".repeat(12),
 				kdf: Some(params),
-				kdf_iterations: None,
 			};
 			let json = serde_json::to_string(&encrypted_seed).unwrap();
 			let deserialized: EncryptedWalletSeed = serde_json::from_str(&json).unwrap();
@@ -1060,81 +1020,6 @@ mod tests {
 		assert!(wallet_seed == reloaded_seed);
 		let migrated_json = fs::read_to_string(&seed_file_path).unwrap();
 		assert!(migrated_json.contains("argon2id"));
-	}
-
-	/// Encrypts `seed` the way seed files with a `kdf_iterations` field were
-	/// written: PBKDF2-HMAC-SHA512, 16-byte salt, no `kdf` field.
-	fn recorded_iterations_seed(
-		seed: &WalletSeed,
-		password: &str,
-		iterations: u32,
-	) -> EncryptedWalletSeed {
-		let salt = [7u8; 16];
-		let nonce = [9u8; 12];
-		let key =
-			EncryptedWalletSeed::derive_key(&salt, password.as_bytes(), None, iterations).unwrap();
-		let mut enc_bytes = seed.0.to_vec();
-		ChaCha20Poly1305::new((&*key).into())
-			.encrypt_in_place((&nonce).into(), &[], &mut enc_bytes)
-			.unwrap();
-		EncryptedWalletSeed {
-			encrypted_seed: enc_bytes.to_hex(),
-			salt: salt.to_hex(),
-			nonce: nonce.to_hex(),
-			kdf: None,
-			kdf_iterations: Some(iterations),
-		}
-	}
-
-	#[test]
-	fn recorded_iterations_seed_file_opens_and_migrates() {
-		let password = ZeroingString::from("passwoid");
-		let wallet_seed = WalletSeed::init_new(32).unwrap();
-		let enc = recorded_iterations_seed(&wallet_seed, &password, 210_000);
-		let json = serde_json::to_string_pretty(&enc).unwrap();
-		assert!(json.contains("\"kdf_iterations\": 210000"));
-		assert!(!json.contains("argon2id"));
-
-		let temp_dir = mwc_wallet_util::mwc_crates::tempfile::TempDir::new().unwrap();
-		let wallet_dir = temp_dir.path().join("wallet");
-		mwc_util::file::ensure_owner_only_dir_all(&wallet_dir).unwrap();
-		let data_file_dir = wallet_dir.to_str().unwrap().to_owned();
-		let seed_file_path = wallet_dir.join(SEED_FILE);
-		mwc_util::file::write_new_owner_only_file(&seed_file_path, json.as_bytes()).unwrap();
-
-		// A wrong password fails and leaves the file alone.
-		assert!(WalletSeed::from_file(&data_file_dir, ZeroingString::from("nope")).is_err());
-		assert_eq!(fs::read_to_string(&seed_file_path).unwrap(), json);
-
-		let loaded = WalletSeed::from_file(&data_file_dir, password.clone()).unwrap();
-		assert!(loaded == wallet_seed);
-
-		let migrated_json = fs::read_to_string(&seed_file_path).unwrap();
-		assert!(migrated_json.contains("argon2id"));
-		assert!(!migrated_json.contains("kdf_iterations"));
-		let migrated: EncryptedWalletSeed = serde_json::from_str(&migrated_json).unwrap();
-		assert!(!migrated.is_legacy());
-		assert!(WalletSeed::from_file(&data_file_dir, password).unwrap() == wallet_seed);
-	}
-
-	#[test]
-	fn out_of_range_recorded_iterations_are_rejected() {
-		let password = "passwoid";
-		let wallet_seed = WalletSeed::init_new(32).unwrap();
-		let mut enc = recorded_iterations_seed(&wallet_seed, password, 1);
-		assert!(enc.decrypt(password).unwrap() == wallet_seed);
-		enc.kdf_iterations = Some(0);
-		assert!(enc.decrypt(password).is_err());
-		enc.kdf_iterations = Some(MAX_RECORDED_PBKDF2_ITERATIONS + 1);
-		assert!(enc.decrypt(password).is_err());
-		enc.kdf_iterations = Some(u32::MAX);
-		assert!(enc.decrypt(password).is_err());
-
-		// A file may not name both KDFs.
-		let mut enc =
-			EncryptedWalletSeed::from_seed(&wallet_seed, ZeroingString::from(password)).unwrap();
-		enc.kdf_iterations = Some(LEGACY_PBKDF2_ITERATIONS);
-		assert!(enc.decrypt(password).is_err());
 	}
 
 	fn new_seed_dir(
