@@ -30,6 +30,33 @@ use std::time::Duration;
 
 use super::safe_node_error;
 
+/// Largest response body accepted from a node. The largest legitimate
+/// replies, output batches during a scan, are a few MiB.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads a response body, failing once it exceeds `limit` bytes rather than
+/// buffering whatever the server sends.
+async fn read_body(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
+	let too_large = || Error::ResponseError(format!("Response larger than {} bytes", limit));
+	if let Some(len) = resp.content_length() {
+		if len > limit as u64 {
+			return Err(too_large());
+		}
+	}
+	let mut body = Vec::new();
+	while let Some(chunk) = resp
+		.chunk()
+		.await
+		.map_err(|e| Error::ResponseError(format!("Cannot get response: {}", e)))?
+	{
+		if body.len() + chunk.len() > limit {
+			return Err(too_large());
+		}
+		body.extend_from_slice(&chunk);
+	}
+	Ok(body)
+}
+
 #[derive(Clone, Eq, thiserror::Error, PartialEq, Debug)]
 pub enum Error {
 	#[error("Internal error: {0}")]
@@ -344,12 +371,8 @@ impl Client {
 		if !resp.status().is_success() {
 			return Err(Error::HttpStatus(resp.status()));
 		}
-		let bytes = resp
-			.bytes()
-			.await
-			.map_err(|e| Error::ResponseError(format!("Cannot get response: {}", e)))?;
-		std::str::from_utf8(&bytes)
-			.map(str::to_owned)
+		let bytes = read_body(resp, MAX_RESPONSE_BYTES).await?;
+		String::from_utf8(bytes)
 			.map_err(|e| Error::ResponseError(format!("Response is not valid UTF-8: {}", e)))
 	}
 
@@ -510,5 +533,127 @@ mod tests {
 		assert!(!error.contains('\u{1b}'));
 		assert!(!error.contains('\u{7}'));
 		assert!(!error.contains('\u{202e}'));
+	}
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+	use super::*;
+	use mwc_wallet_util::mwc_util::init_global_runtime;
+	use std::io::{BufRead, BufReader, Write};
+	use std::net::TcpListener;
+
+	/// Serves one response made of `head` followed by `body_len` spaces.
+	fn serve_once(head: String, body_len: usize) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let (mut stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream.try_clone().unwrap());
+			let mut line = String::new();
+			while reader.read_line(&mut line).unwrap_or(0) > 0 {
+				if line == "\r\n" {
+					break;
+				}
+				line.clear();
+			}
+			let _ = stream.write_all(head.as_bytes());
+			let block = vec![b' '; 4096];
+			let mut left = body_len;
+			while left > 0 {
+				let n = left.min(block.len());
+				if stream.write_all(&block[..n]).is_err() {
+					return;
+				}
+				left -= n;
+			}
+		});
+		url
+	}
+
+	fn body_of(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
+		init_global_runtime().unwrap();
+		let url = url.to_owned();
+		run_global_async_block(async move {
+			let resp = reqwest::Client::builder()
+				.no_proxy()
+				.build()
+				.unwrap()
+				.get(&url)
+				.send()
+				.await
+				.unwrap();
+			read_body(resp, limit).await
+		})
+		.unwrap()
+	}
+
+	#[test]
+	fn response_size_limit() {
+		let limit = 64 * 1024;
+
+		// Declared length over the limit.
+		let url = serve_once(
+			format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				limit + 1
+			),
+			limit + 1,
+		);
+		assert!(body_of(&url, limit).is_err());
+
+		// No declared length; the body runs past the limit.
+		let url = serve_once(
+			"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+			limit * 4,
+		);
+		assert!(body_of(&url, limit).is_err());
+
+		// Exactly the limit is accepted.
+		let url = serve_once(
+			format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				limit
+			),
+			limit,
+		);
+		assert_eq!(body_of(&url, limit).unwrap().len(), limit);
+	}
+
+	/// Every redirect status is reported as an error and never followed: the
+	/// target must not see a request.
+	#[test]
+	fn redirects_are_not_followed() {
+		init_global_runtime().unwrap();
+		let client = Client::new(0).unwrap();
+		let target = TcpListener::bind("127.0.0.1:0").unwrap();
+		let target_url = format!("http://{}", target.local_addr().unwrap());
+		let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let hits2 = hits.clone();
+		std::thread::spawn(move || {
+			while let Ok((mut stream, _)) = target.accept() {
+				hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+			}
+		});
+		for status in [
+			reqwest::StatusCode::MOVED_PERMANENTLY,
+			reqwest::StatusCode::FOUND,
+			reqwest::StatusCode::TEMPORARY_REDIRECT,
+			reqwest::StatusCode::PERMANENT_REDIRECT,
+		] {
+			let url = serve_once(
+				format!(
+					"HTTP/1.1 {}\r\nLocation: {}/v2/foreign\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+					status, target_url
+				),
+				0,
+			);
+			let request = client
+				._create_post_request_ex(&url, &None, None, &serde_json::json!({"a": 1}))
+				.unwrap();
+			assert_eq!(client.send_request(request), Err(Error::HttpStatus(status)));
+		}
+		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 	}
 }

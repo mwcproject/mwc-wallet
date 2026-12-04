@@ -2101,6 +2101,22 @@ mod tests {
 		Ok(())
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn stored_tx_file_is_private() -> Result<(), Error> {
+		use std::os::unix::fs::PermissionsExt;
+		let directory = TestWalletDir::new()?;
+		let wallet = test_wallet(&directory)?;
+		let uuid = Uuid::new_v4().to_string();
+		wallet.store_tx(&uuid, &Transaction::empty())?;
+		let file = directory
+			.path()
+			.join(TX_SAVE_DIR)
+			.join(format!("{}.mwctx", uuid));
+		assert_eq!(fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+		Ok(())
+	}
+
 	fn with_legacy_component(
 		identifier: &Identifier,
 		legacy_component: u32,

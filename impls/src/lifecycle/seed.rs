@@ -460,6 +460,31 @@ impl WalletSeed {
 		Ok(wallet_seed)
 	}
 
+	/// Re-encrypts the seed file of `data_file_dir` with `password`. The new
+	/// file is checked before it atomically replaces the old one, so a failure
+	/// leaves the old file in place.
+	pub fn rewrite_file(
+		data_file_dir: &str,
+		seed: &WalletSeed,
+		password: mwc_util::ZeroingString,
+	) -> Result<(), Error> {
+		WalletSeed::validate_mnemonic_length(seed.0.len())?;
+		let seed_file_path = Path::new(data_file_dir).join(SEED_FILE);
+		let enc_seed = EncryptedWalletSeed::from_seed(seed, password.clone())?;
+		if enc_seed.decrypt(&password)? != *seed {
+			return Err(Error::Encryption(
+				"New seed encryption did not round trip".to_owned(),
+			));
+		}
+		replace_seed_file(&seed_file_path, &enc_seed)?;
+		if WalletSeed::from_file(data_file_dir, password)? != *seed {
+			return Err(Error::Encryption(
+				"New seed file does not match the seed".to_owned(),
+			));
+		}
+		Ok(())
+	}
+
 	pub fn delete_seed_file(data_file_dir: &str) -> Result<(), Error> {
 		let seed_file_path = Path::new(data_file_dir).join(SEED_FILE);
 		debug!("Deleting wallet seed file at: {}", seed_file_path.display());
@@ -795,6 +820,11 @@ mod tests {
 		enc_wallet_seed.nonce = "wrongnonce".to_owned();
 		let decrypted_wallet_seed = enc_wallet_seed.decrypt(&password);
 		assert!(decrypted_wallet_seed.is_err());
+
+		// Nonce of the wrong length
+		enc_wallet_seed.nonce = "00".to_owned();
+		let decrypted_wallet_seed = enc_wallet_seed.decrypt(&password);
+		assert!(decrypted_wallet_seed.is_err());
 	}
 
 	#[test]
@@ -990,5 +1020,66 @@ mod tests {
 		assert!(wallet_seed == reloaded_seed);
 		let migrated_json = fs::read_to_string(&seed_file_path).unwrap();
 		assert!(migrated_json.contains("argon2id"));
+	}
+
+	fn new_seed_dir(
+		password: &str,
+	) -> (mwc_wallet_util::mwc_crates::tempfile::TempDir, WalletSeed) {
+		let temp_dir = mwc_wallet_util::mwc_crates::tempfile::TempDir::new().unwrap();
+		let seed = WalletSeed::init_file(
+			temp_dir.path().join("wallet").to_str().unwrap(),
+			32,
+			None,
+			ZeroingString::from(password),
+			false,
+			#[cfg(feature = "test-support")]
+			false,
+		)
+		.unwrap();
+		(temp_dir, seed)
+	}
+
+	#[test]
+	fn rewrite_changes_password() {
+		let (temp_dir, seed) = new_seed_dir("old");
+		let wallet_dir = temp_dir.path().join("wallet");
+		let data_file_dir = wallet_dir.to_str().unwrap();
+		WalletSeed::rewrite_file(data_file_dir, &seed, ZeroingString::from("new")).unwrap();
+		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("old")).is_err());
+		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("new")).unwrap() == seed);
+		// Only the seed file is left: no temporary file and no backup.
+		assert_eq!(fs::read_dir(&wallet_dir).unwrap().count(), 1);
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			assert_eq!(
+				fs::metadata(wallet_dir.join(SEED_FILE))
+					.unwrap()
+					.permissions()
+					.mode()
+					& 0o777,
+				0o600
+			);
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn failed_rewrite_keeps_old_seed_file() {
+		use std::os::unix::fs::PermissionsExt;
+		let (temp_dir, seed) = new_seed_dir("old");
+		let wallet_dir = temp_dir.path().join("wallet");
+		let data_file_dir = wallet_dir.to_str().unwrap();
+		let seed_file = wallet_dir.join(SEED_FILE);
+		let before = fs::read(&seed_file).unwrap();
+
+		// A directory the replacement cannot be created in makes the write fail.
+		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o500)).unwrap();
+		let result = WalletSeed::rewrite_file(data_file_dir, &seed, ZeroingString::from("new"));
+		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+		assert!(result.is_err());
+		assert_eq!(fs::read(&seed_file).unwrap(), before);
+		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("old")).unwrap() == seed);
 	}
 }
