@@ -66,7 +66,7 @@ use mwc_wallet_util::mwc_util::ToHex;
 
 #[cfg(feature = "test-support")]
 use mwc_wallet_libwallet::step_rng::StepRng;
-use mwc_wallet_util::mwc_core::ser::Readable;
+use mwc_wallet_util::mwc_core::ser::NetworkReadable;
 use mwc_wallet_util::mwc_crates::log::{debug, error};
 use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 
@@ -412,7 +412,8 @@ fn read_stored_tx(mut tx_file: File, context_id: u32) -> Result<Transaction, Err
 		ser::ProtocolVersion(2),
 		ser::ProtocolVersion(1),
 	] {
-		if let Ok(tx) = ser::deserialize_strict(&mut &tx_bin[..], version, context_id, true) {
+		if let Ok(tx) = ser::deserialize_network_strict(&mut &tx_bin[..], version, context_id, true)
+		{
 			return Ok(tx);
 		}
 	}
@@ -626,13 +627,14 @@ where
 		})
 	}
 
-	fn iter_impl<'a, T: Readable + 'a>(
+	fn iter_impl<'a, T: NetworkReadable + 'a>(
 		&'a self,
 		prefix: u8,
 	) -> Result<Box<dyn Iterator<Item = T> + 'a>, Error> {
 		let protocol_version = self.db.protocol_version();
 		let prefix_iter = self.db.iter(&[prefix], move |_, mut v| {
-			ser::deserialize_strict(&mut v, protocol_version, self.context_id, true).map_err(From::from)
+			ser::deserialize_network_strict(&mut v, protocol_version, self.context_id, true)
+				.map_err(From::from)
 		});
 		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
 		Ok(Box::new(values.into_iter()))
@@ -924,7 +926,7 @@ where
 		let prefix_iter = self
 			.db
 			.iter(&[ACCOUNT_PATH_MAPPING_PREFIX], move |_, mut v| {
-				ser::deserialize_strict(&mut v, protocol_version, self.context_id, true)
+				ser::deserialize_network_strict(&mut v, protocol_version, self.context_id, true)
 				.map_err(From::from)
 			});
 		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
@@ -943,7 +945,9 @@ where
 		let path = path::Path::new(&self.data_file_dir)
 			.join(TX_SAVE_DIR)
 			.join(&filename);
-		let tx_hex = ser::ser_vec(self.context_id, tx, STORED_TX_PROTOCOL_VERSION, true)?.to_hex();
+		let tx_hex =
+			ser::serialize_network_vec(self.context_id, tx, STORED_TX_PROTOCOL_VERSION, true)?
+				.to_hex();
 		replace_owner_only_file_with(&path, |stored_tx| stored_tx.write_all(tx_hex.as_bytes()))?;
 		Ok(())
 	}
@@ -1112,7 +1116,7 @@ where
 		let context_id = self.context_id;
 		let mut blocks: Vec<ScannedBlockInfo> = batch
 			.iter(&[LAST_SCANNED_BLOCK], move |k, mut v| {
-				ser::deserialize_strict(&mut v, protocol_version, context_id, true)
+				ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)
 					.map(|pos: ScannedBlockInfo| (k.to_vec(), pos))
 					.map_err(mwc_store::Error::from)
 			})?
@@ -1207,7 +1211,7 @@ where
 	C: NodeClient,
 	K: Keychain,
 {
-	fn iter_impl<T: Readable + 'static>(
+	fn iter_impl<T: NetworkReadable + 'static>(
 		&self,
 		prefix: u8,
 	) -> Result<Box<dyn Iterator<Item = T>>, Error> {
@@ -1218,13 +1222,14 @@ where
 		let protocol_version = db.protocol_version();
 		let context_id = self.store.get_context_id();
 		let prefix_iter = db.iter(&[prefix], move |_, mut v| {
-			ser::deserialize_strict(&mut v, protocol_version, context_id, true).map_err(From::from)
+			ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)
+				.map_err(From::from)
 		});
 		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
 		Ok(Box::new(values.into_iter()))
 	}
 
-	fn keyed_iter_impl<T: Readable>(&self, prefix: u8) -> Result<Vec<(Vec<u8>, T)>, Error> {
+	fn keyed_iter_impl<T: NetworkReadable>(&self, prefix: u8) -> Result<Vec<(Vec<u8>, T)>, Error> {
 		let db = self.db.borrow();
 		let db = db
 			.as_ref()
@@ -1233,7 +1238,7 @@ where
 		let context_id = self.store.get_context_id();
 		let values = db
 			.iter(&[prefix], move |key, mut value| {
-				ser::deserialize_strict(&mut value, protocol_version, context_id, true)
+				ser::deserialize_network_strict(&mut value, protocol_version, context_id, true)
 					.map(|value| (key.to_vec(), value))
 					.map_err(mwc_store::Error::from)
 			})?
@@ -1561,7 +1566,7 @@ where
 		// Cleaning up the head blocks...
 		let mut heights: Vec<u64> = db
 			.iter(&[LAST_SCANNED_BLOCK], move |k, mut v| {
-				ser::deserialize_strict(&mut v, protocol_version, context_id, true)
+				ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)
 					.map(|pos: ScannedBlockInfo| (k.to_vec(), pos))
 					.map_err(mwc_store::Error::from)
 			})?
@@ -1890,7 +1895,8 @@ where
 		let context_id = self.store.get_context_id();
 
 		let prefix_iter = db.iter(&[ACCOUNT_PATH_MAPPING_PREFIX], move |_, mut v| {
-			ser::deserialize_strict(&mut v, protocol_version, context_id, true).map_err(From::from)
+			ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)
+				.map_err(From::from)
 		});
 		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
 		Ok(Box::new(values.into_iter()))
@@ -1992,7 +1998,7 @@ where
 				})?
 				.to_vec();
 
-			let context = ser::deserialize_strict(&mut v, protocol_version, context_id, true)?;
+			let context = ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)?;
 			Ok((slate_id, context))
 		});
 		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;

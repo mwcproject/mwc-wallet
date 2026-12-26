@@ -34,7 +34,8 @@ pub use mwc_keychain;
 pub use mwc_node_lib;
 pub use mwc_node_workflow;
 pub use mwc_p2p;
-pub use mwc_store;
+/// Wallet-owned LMDB storage, independent of node storage.
+pub mod mwc_store;
 pub use mwc_util;
 
 pub use mwc_bch;

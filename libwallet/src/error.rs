@@ -470,8 +470,8 @@ impl From<mwc_wallet_util::mwc_store::Error> for Error {
 		if matches!(
 			&error,
 			mwc_wallet_util::mwc_store::Error::LmdbErr(
-				mwc_wallet_util::mwc_crates::lmdb_zero::error::Error::Code(code)
-			) if *code == mwc_wallet_util::mwc_crates::lmdb_zero::error::MAP_FULL
+				mwc_wallet_util::mwc_store::lmdb_zero::error::Error::Code(code)
+			) if *code == mwc_wallet_util::mwc_store::lmdb_zero::error::MAP_FULL
 		) {
 			return Error::DatabaseMapFull;
 		}

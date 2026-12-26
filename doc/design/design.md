@@ -279,9 +279,10 @@ create wallets, configure the local test chain and manage fixture data.
 | Scan and recovery | [check.rs](../../controller/tests/check.rs) |
 | Accounts and derivation paths | [accounts.rs](../../controller/tests/accounts.rs) |
 
-These tests and their fixture APIs require the `test-support` feature. Tests
-sharing the global wallet/node context run serially. Fixtures use directories
-under `controller/test_output`.
+Run `cargo test --all` from the wallet root to enable `test-support` and `swaps` automatically.
+For the controller alone, use `cargo test -p mwc_wallet_controller --features test-support`.
+Tests sharing the global wallet/node context run serially. Fixtures use
+directories under `controller/test_output`.
 
 ## Related design material
 

@@ -1088,8 +1088,8 @@ impl Context {
 	}
 }
 
-impl ser::Writeable for Context {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::NetworkWriteable for Context {
+	fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		// Keep the secret nonces in one fixed allocation that is wiped on every exit path.
 		let data = sensitive::serialize_json(self).map_err(|e| {
 			ser::Error::CorruptedData(format!("OutputData to json conversion failed, {}", e))
@@ -1098,8 +1098,8 @@ impl ser::Writeable for Context {
 	}
 }
 
-impl ser::Readable for Context {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<Context, ser::Error> {
+impl ser::NetworkReadable for Context {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<Context, ser::Error> {
 		let data = Zeroizing::new(reader.read_bytes_len_prefix()?);
 		serde_json::from_slice(data.as_slice()).map_err(|e| {
 			ser::Error::CorruptedData(format!("Json to OutputData conversion failed, {}", e))
@@ -1888,18 +1888,20 @@ mod tests {
 			let context: Context = serde_json::from_str(fixture).unwrap();
 			let json = serde_json::to_vec(&context).unwrap();
 			let mut encoded = Vec::new();
-			ser::serialize_default(0, &mut encoded, &context, true).unwrap();
+			ser::serialize_network_default(0, &mut encoded, &context, true).unwrap();
 			assert_eq!(&encoded[..8], &(json.len() as u64).to_be_bytes());
 			assert_eq!(&encoded[8..], &json);
 
-			let decoded: Context = ser::deserialize_default(0, &mut &encoded[..], true).unwrap();
+			let decoded: Context =
+				ser::deserialize_network_default(0, &mut &encoded[..], true).unwrap();
 			assert_eq!(serde_json::to_vec(&decoded).unwrap(), json);
 
 			// Fail while writing either the length prefix or the JSON body.
 			for length in [0, 7, 8, 64] {
 				let mut short = vec![0u8; length];
 				let error =
-					ser::serialize_default(0, &mut short.as_mut_slice(), &context, true).unwrap_err();
+					ser::serialize_network_default(0, &mut short.as_mut_slice(), &context, true)
+						.unwrap_err();
 				assert!(
 					matches!(error, ser::Error::IOErr(e) if e.kind() == std::io::ErrorKind::WriteZero)
 				);

@@ -822,7 +822,7 @@ where
 		// The matching in-process client encodes validated commitments as hex. A
 		// decode or response-serialization failure is a broken fixture protocol.
 		let split = m.body.split(',');
-		let mut outputs: Vec<mwc_api::Output> = vec![];
+		let mut outputs: Vec<mwc_api::ApiOutput> = vec![];
 		for o in split {
 			if o.is_empty() {
 				continue;
@@ -1268,7 +1268,7 @@ impl NodeClient for LocalWalletClient {
 		let m = r.recv().unwrap();
 		// The matching handler serializes this concrete type from validated fixture
 		// data, so malformed JSON is a private-protocol programming failure.
-		let outputs: Vec<mwc_api::Output> = serde_json::from_str(&m.body).unwrap();
+		let outputs: Vec<mwc_api::ApiOutput> = serde_json::from_str(&m.body).unwrap();
 		let mut api_outputs = HashMap::new();
 		for out in outputs {
 			api_outputs.insert(

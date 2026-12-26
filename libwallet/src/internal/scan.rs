@@ -26,7 +26,6 @@ use crate::wallet_lock;
 use crate::Error;
 use crate::ReplayMitigationConfig;
 use mwc_wallet_util::mwc_api;
-use mwc_wallet_util::mwc_chain::Chain;
 use mwc_wallet_util::mwc_core::consensus::DAY_HEIGHT;
 use mwc_wallet_util::mwc_core::consensus::WEEK_HEIGHT;
 use mwc_wallet_util::mwc_core::core::Committed;
@@ -3073,7 +3072,8 @@ where
 
 	// It is a safe height, we can't rollback there at node level. A young chain
 	// intentionally clamps the additional two-day archive margin to genesis.
-	let archive_height = Chain::height_2_archive_height(wallet.get_context_id(), tip_height)
+	let archive_height = global::PibdArchive::Current
+		.height(wallet.get_context_id(), tip_height)
 		.saturating_sub(DAY_HEIGHT * 2);
 
 	// Validated outputs states against the chain

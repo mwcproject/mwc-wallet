@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::swap::Error;
-use mwc_wallet_util::mwc_crates::rustls::crypto::ring;
+use mwc_wallet_util::mwc_crates::rustls::crypto::aws_lc_rs;
 use mwc_wallet_util::mwc_crates::rustls::pki_types::{CertificateDer, ServerName};
 use mwc_wallet_util::mwc_crates::rustls::{
 	ClientConfig, ClientConnection, RootCertStore, StreamOwned,
@@ -144,7 +144,7 @@ impl LineStream {
 				Error::ElectrumNodeClient(format!("Unable to add native cert, {}", e))
 			})?;
 		}
-		let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+		let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
 			.with_safe_default_protocol_versions()
 			.map_err(|e| {
 				Error::ElectrumNodeClient(format!(
@@ -393,7 +393,7 @@ mod tests {
 	}
 
 	fn tls_line_stream(socket: TcpStream, timeout: Duration) -> LineStream {
-		let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+		let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
 			.with_safe_default_protocol_versions()
 			.unwrap()
 			.with_root_certificates(RootCertStore::empty())

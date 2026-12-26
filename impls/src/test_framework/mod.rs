@@ -57,12 +57,12 @@ pub use self::{
 fn get_output_local(
 	chain: &Chain,
 	commit: pedersen::Commitment,
-) -> Result<Option<mwc_api::Output>, mwc_chain::Error> {
+) -> Result<Option<mwc_api::ApiOutput>, mwc_chain::Error> {
 	let Some((output, pos)) = chain.get_unspent(commit)? else {
 		return Ok(None);
 	};
 
-	Ok(Some(mwc_api::Output::new(
+	Ok(Some(mwc_api::ApiOutput::new(
 		&output.commitment(),
 		pos.height,
 		pos.pos,

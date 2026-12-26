@@ -29,6 +29,9 @@ mwc_wallet_config = { path = "../config", version = "7.0.0" }
 mwc_wallet_util = { path = "../util", version = "7.0.0" }
 mwc_wallet_workflow = { path = "../wallet_workflow", version = "7.0.0" }
 
+[dev-dependencies]
+mwc_wallet_lib = { path = ".", features = ["test-support"] }
+
 [features]
 test-support = [
 	"mwc_wallet_api/test-support",

@@ -713,8 +713,8 @@ pub struct OutputData {
 	pub tx_log_entry: Option<u32>,
 }
 
-impl ser::Writeable for OutputData {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::NetworkWriteable for OutputData {
+	fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let output_vct = serde_json::to_vec(self).map_err(|e| {
 			ser::Error::CorruptedData(format!("OutputData to json conversion failed, {}", e))
 		})?;
@@ -728,8 +728,8 @@ impl ser::Writeable for OutputData {
 	}
 }
 
-impl ser::Readable for OutputData {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<OutputData, ser::Error> {
+impl ser::NetworkReadable for OutputData {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<OutputData, ser::Error> {
 		let data = reader.read_bytes_len_prefix()?;
 		serde_json::from_slice(&data[..])
 			.map_err(|e| ser::Error::CorruptedData(format!("json to OutputData failed, {}", e)))
@@ -1310,8 +1310,8 @@ impl Context {
 	}
 }
 
-impl ser::Writeable for Context {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::NetworkWriteable for Context {
+	fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let data = sensitive::serialize_json(self).map_err(|e| {
 			ser::Error::CorruptedData(format!("Context to json conversion failed, {}", e))
 		})?;
@@ -1326,8 +1326,8 @@ impl ser::Writeable for Context {
 	}
 }
 
-impl ser::Readable for Context {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<Context, ser::Error> {
+impl ser::NetworkReadable for Context {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<Context, ser::Error> {
 		let data = Zeroizing::new(reader.read_bytes_len_prefix()?);
 		serde_json::from_slice(data.as_slice()).map_err(|e| {
 			ser::Error::CorruptedData(format!("json to Context conversion failed, {}", e))
@@ -1613,15 +1613,15 @@ impl TxLogEntry {
 	}
 }
 
-impl ser::Writeable for TxLogEntry {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::NetworkWriteable for TxLogEntry {
+	fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let data = self.serialized_for_storage()?;
 		writer.write_bytes(&data)
 	}
 }
 
-impl ser::Readable for TxLogEntry {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<TxLogEntry, ser::Error> {
+impl ser::NetworkReadable for TxLogEntry {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<TxLogEntry, ser::Error> {
 		let data = reader.read_bytes_len_prefix()?;
 		serde_json::from_slice(&data[..]).map_err(|e| {
 			ser::Error::CorruptedData(format!("json to TxLogEntry conversion failed, {}", e))
@@ -1818,8 +1818,8 @@ pub struct AcctPathMapping {
 	pub path: Identifier,
 }
 
-impl ser::Writeable for AcctPathMapping {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::NetworkWriteable for AcctPathMapping {
+	fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let data = serde_json::to_vec(self).map_err(|e| {
 			ser::Error::CorruptedData(format!("AcctPathMapping to json conversion failed, {}", e))
 		})?;
@@ -1833,8 +1833,8 @@ impl ser::Writeable for AcctPathMapping {
 	}
 }
 
-impl ser::Readable for AcctPathMapping {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<AcctPathMapping, ser::Error> {
+impl ser::NetworkReadable for AcctPathMapping {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<AcctPathMapping, ser::Error> {
 		let data = reader.read_bytes_len_prefix()?;
 		serde_json::from_slice(&data[..]).map_err(|e| {
 			ser::Error::CorruptedData(format!("json to AcctPathMapping conversion failed, {}", e))
@@ -1863,8 +1863,8 @@ impl ScannedBlockInfo {
 	}
 }
 
-impl ser::Writeable for ScannedBlockInfo {
-	fn write<W: ser::Writer>(&self, writer: &mut W) -> Result<(), ser::Error> {
+impl ser::NetworkWriteable for ScannedBlockInfo {
+	fn write_network<W: ser::NetworkWriter>(&self, writer: &mut W) -> Result<(), ser::Error> {
 		let data = serde_json::to_vec(self).map_err(|e| {
 			ser::Error::CorruptedData(format!(
 				"ScannedBlockInfo for json conversion failed, {}",
@@ -1881,8 +1881,8 @@ impl ser::Writeable for ScannedBlockInfo {
 	}
 }
 
-impl ser::Readable for ScannedBlockInfo {
-	fn read<R: ser::Reader>(reader: &mut R) -> Result<ScannedBlockInfo, ser::Error> {
+impl ser::NetworkReadable for ScannedBlockInfo {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<ScannedBlockInfo, ser::Error> {
 		let data = reader.read_bytes_len_prefix()?;
 		serde_json::from_slice(&data[..]).map_err(|e| {
 			ser::Error::CorruptedData(format!("json to ScannedBlockInfo conversion failed, {}", e))
@@ -2529,7 +2529,7 @@ mod tests {
 		let json = serde_json::to_vec(value).unwrap();
 		let mut bytes = (json.len() as u64).to_be_bytes().to_vec();
 		bytes.extend_from_slice(&json);
-		ser::deserialize_default(0, &mut bytes.as_slice(), true)
+		ser::deserialize_network_default(0, &mut bytes.as_slice(), true)
 	}
 
 	#[test]
@@ -2551,9 +2551,9 @@ mod tests {
 
 		// Rewriting the record persists null, preserving all transaction history.
 		let mut rewritten = Vec::new();
-		ser::serialize_default(0, &mut rewritten, &restored, true).unwrap();
+		ser::serialize_network_default(0, &mut rewritten, &restored, true).unwrap();
 		let reread: TxLogEntry =
-			ser::deserialize_default(0, &mut rewritten.as_slice(), true).unwrap();
+			ser::deserialize_network_default(0, &mut rewritten.as_slice(), true).unwrap();
 		assert_eq!(serde_json::to_value(&reread).unwrap(), expected);
 	}
 

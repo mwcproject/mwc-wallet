@@ -60,9 +60,12 @@ pub fn post(context_id: u32, input_path: String, fluff: Option<bool>) -> Result<
 		ser::ProtocolVersion(2),
 		ser::ProtocolVersion(1),
 	] {
-		if let Ok(parsed) =
-			ser::deserialize_strict::<Transaction, _>(&mut &tx_bin[..], version, context_id, true)
-		{
+		if let Ok(parsed) = ser::deserialize_network_strict::<Transaction, _>(
+			&mut &tx_bin[..],
+			version,
+			context_id,
+			true,
+		) {
 			tx = Some(parsed);
 			break;
 		}

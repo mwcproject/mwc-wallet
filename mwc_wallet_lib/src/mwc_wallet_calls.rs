@@ -50,7 +50,6 @@ use mwc_wallet_util::mwc_crates::serde::de::DeserializeOwned;
 use mwc_wallet_util::mwc_crates::serde_json;
 use mwc_wallet_util::mwc_crates::serde_json::{Value, json};
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
-use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
 use mwc_wallet_util::mwc_crates::zip;
 use mwc_wallet_util::mwc_keychain::{ExtKeychain, Identifier};
 use mwc_wallet_util::mwc_node_lib::ffi::LIB_CALLBACKS;

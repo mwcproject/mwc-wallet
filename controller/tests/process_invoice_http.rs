@@ -193,8 +193,8 @@ fn compact_http_invoice_saves_finalized_transaction() -> Result<(), mwc_wallet_c
 	posted.validate(0, Weighting::AsTransaction, &mut secp)?;
 	stored.validate(0, Weighting::AsTransaction, &mut secp)?;
 	assert_eq!(
-		ser::ser_vec(0, &stored, ser::ProtocolVersion::local(), true).unwrap(),
-		ser::ser_vec(0, &posted, ser::ProtocolVersion::local(), true).unwrap(),
+		ser::serialize_network_vec(0, &stored, ser::ProtocolVersion::local(), true).unwrap(),
+		ser::serialize_network_vec(0, &posted, ser::ProtocolVersion::local(), true).unwrap(),
 		"the saved transaction must match the transaction that was posted"
 	);
 	// Simulate eviction from the node's pending pool and repost the disk copy.
