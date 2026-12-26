@@ -24,7 +24,9 @@ use self::Error::NotFoundErr;
 use mwc_core::global;
 use mwc_core::ser::{self, ProtocolVersion};
 use mwc_crates::log::{debug, info, trace};
-use mwc_crates::parking_lot::{RecursiveRwLock, RecursiveRwLockReadGuard};
+use mwc_crates::parking_lot::{
+	MappedRecursiveRwLockReadGuard, RecursiveRwLock, RecursiveRwLockReadGuard,
+};
 
 /// number of bytes to grow the database by when needed
 pub const ALLOC_CHUNK_SIZE_DEFAULT: usize = 134_217_728; //128 MB
@@ -154,13 +156,17 @@ fn resize_threshold_exceeded(
 
 // Existing wallet records use the protocol v3 encoding, independent of the node DB format.
 const DEFAULT_DB_VERSION: ProtocolVersion = ProtocolVersion(3);
+const RESIZE_FAILED: &str = "LMDB resize failed. Recreate the store before continuing.";
+
+type EnvGuard<'a> = MappedRecursiveRwLockReadGuard<'a, Arc<lmdb_zero::Environment>>;
 
 /// LMDB-backed store facilitating data access and serialization. All writes
 /// are done through a Batch abstraction providing atomicity.
 pub struct Store {
-	env: Arc<lmdb_zero::Environment>,
+	// Transactions hold a read guard for their entire lifetime. A failed remap
+	// permanently removes the environment for all versions of this store.
+	env: Arc<RecursiveRwLock<Option<Arc<lmdb_zero::Environment>>>>,
 	db: Arc<RecursiveRwLock<Option<Arc<lmdb_zero::Database<'static>>>>>,
-	resize_lock: Arc<RecursiveRwLock<()>>,
 	name: String,
 	version: ProtocolVersion,
 	alloc_chunk_size: usize,
@@ -209,23 +215,15 @@ impl Store {
 
 		debug!("DB Mapsize for {} is {}", full_path, env.info()?.mapsize);
 		let res = Store {
-			env: Arc::new(env),
+			env: Arc::new(RecursiveRwLock::new(Some(Arc::new(env)))),
 			db: Arc::new(RecursiveRwLock::new(None)),
-			resize_lock: Arc::new(RecursiveRwLock::new(())),
 			name: db_name,
 			version: DEFAULT_DB_VERSION,
 			alloc_chunk_size,
 			context_id,
 		};
 
-		{
-			let mut w = res.db.write();
-			*w = Some(Arc::new(lmdb_zero::Database::open(
-				res.env.clone(),
-				Some(&res.name),
-				&lmdb_zero::DatabaseOptions::new(lmdb_zero::db::CREATE),
-			)?));
-		}
+		res.open()?;
 		Ok(res)
 	}
 
@@ -239,7 +237,6 @@ impl Store {
 		Store {
 			env: self.env.clone(),
 			db: self.db.clone(),
-			resize_lock: self.resize_lock.clone(),
 			name: self.name.clone(),
 			version,
 			alloc_chunk_size,
@@ -257,15 +254,20 @@ impl Store {
 		self.context_id
 	}
 
-	/// Opens the database environment
+	fn read_env(&self) -> Result<EnvGuard<'_>, Error> {
+		RecursiveRwLockReadGuard::try_map(self.env.read(), Option::as_ref)
+			.map_err(|_| Error::DbUnavailable(RESIZE_FAILED.to_owned()))
+	}
+
+	/// Opens the database in the current environment. A failed remap requires a new store.
 	pub fn open(&self) -> Result<(), Error> {
-		let _resize_guard = self.resize_lock.read();
+		let env = self.read_env()?;
 		let mut w = self.db.write();
 		if w.is_some() {
 			return Ok(());
 		}
 		*w = Some(Arc::new(lmdb_zero::Database::open(
-			self.env.clone(),
+			Arc::clone(&env),
 			Some(&self.name),
 			&lmdb_zero::DatabaseOptions::new(lmdb_zero::db::CREATE),
 		)?));
@@ -274,9 +276,9 @@ impl Store {
 
 	/// Determines whether the environment needs a resize based on a simple percentage threshold
 	pub fn needs_resize(&self) -> Result<bool, Error> {
-		let _resize_guard = self.resize_lock.read();
-		let env_info = self.env.info()?;
-		let stat = self.env.stat()?;
+		let env = self.read_env()?;
+		let env_info = env.info()?;
+		let stat = env.stat()?;
 
 		let size_used = lmdb_size_used_bytes(stat.psize as usize, env_info.last_pgno)?;
 		trace!("DB map size: {}", env_info.mapsize);
@@ -313,19 +315,18 @@ impl Store {
 	/// Increments the database size by as many ALLOC_CHUNK_SIZES
 	/// to give a minimum threshold of free space
 	pub fn do_resize(&self) -> Result<(), Error> {
-		// Do active waiting for write with try lock, because write() lock will block next read
-		// locks that can make a deadlock. Active write lock waiting should be fine
-		let _resize_guard = loop {
-			match self.resize_lock.try_write() {
-				Some(l) => break l,
-				None => {
-					std::thread::sleep(Duration::from_millis(25));
-					continue;
-				}
+		// Allow nested readers to finish while waiting for exclusive access.
+		let mut env_guard = loop {
+			if let Some(guard) = self.env.try_write() {
+				break guard;
 			}
+			std::thread::sleep(Duration::from_millis(25));
 		};
-		let env_info = self.env.info()?;
-		let stat = self.env.stat()?;
+		let env = env_guard
+			.as_ref()
+			.ok_or_else(|| Error::DbUnavailable(RESIZE_FAILED.to_owned()))?;
+		let env_info = env.info()?;
+		let stat = env.stat()?;
 		let size_used = lmdb_size_used_bytes(stat.psize as usize, env_info.last_pgno)?;
 
 		let new_mapsize = if env_info.mapsize < self.alloc_chunk_size {
@@ -348,19 +349,20 @@ impl Store {
 			tot
 		};
 
-		// Note: Intentionally closing and None DB during resize.
-		// If resize failed, none of DB will be opened, so any db access will fails.
-		// It is expected behavior, we can't keep using prev instance because it is almost full
-		// and performance is degrading. We need to do resize of fail.
+		// Keep the database closed until both remapping and reopening succeed.
 		let mut w = self.db.write();
 		*w = None;
 
-		unsafe {
-			self.env.set_mapsize(new_mapsize)?;
+		// SAFETY: The exclusive environment guard excludes all transactions.
+		if let Err(err) = unsafe { env.set_mapsize(new_mapsize) } {
+			// LMDB may already have unmapped the old pages. Even querying
+			// metadata on this environment is no longer safe.
+			*env_guard = None;
+			return Err(err.into());
 		}
 
 		*w = Some(Arc::new(lmdb_zero::Database::open(
-			self.env.clone(),
+			Arc::clone(env),
 			Some(&self.name),
 			&lmdb_zero::DatabaseOptions::new(lmdb_zero::db::CREATE),
 		)?));
@@ -395,12 +397,12 @@ impl Store {
 	/// Database values use the full block format, including block extras.
 	/// Note: Creates a new read transaction so will *not* see any uncommitted data.
 	pub fn get_ser<T: ser::NetworkReadable>(&self, key: &[u8]) -> Result<Option<T>, Error> {
-		let _resize_guard = self.resize_lock.read();
+		let env = self.read_env()?;
 		let lock = self.db.read();
 		let db = lock
 			.as_ref()
 			.ok_or_else(|| Error::DbUnavailable("chain db is None".to_string()))?;
-		let txn = lmdb_zero::ReadTransaction::new(self.env.clone())?;
+		let txn = lmdb_zero::ReadTransaction::new(Arc::clone(&env))?;
 		let access = txn.access();
 		self.get_with(key, &access, &db, |_, mut data| {
 			ser::deserialize_network_strict(
@@ -415,12 +417,12 @@ impl Store {
 
 	/// Whether the provided key exists
 	pub fn exists(&self, key: &[u8]) -> Result<bool, Error> {
-		let _resize_guard = self.resize_lock.read();
+		let env = self.read_env()?;
 		let lock = self.db.read();
 		let db = lock
 			.as_ref()
 			.ok_or_else(|| Error::DbUnavailable("chain db is None".to_string()))?;
-		let txn = lmdb_zero::ReadTransaction::new(self.env.clone())?;
+		let txn = lmdb_zero::ReadTransaction::new(Arc::clone(&env))?;
 		let access = txn.access();
 
 		let res: Option<&lmdb_zero::Ignore> = access.get(db, key).to_opt()?;
@@ -436,12 +438,12 @@ impl Store {
 	where
 		F: Fn(&[u8], &[u8]) -> Result<T, Error>,
 	{
-		let resize_guard = self.resize_lock.read();
+		let resize_guard = self.read_env()?;
 		let lock = self.db.read();
 		let db = lock
 			.as_ref()
 			.ok_or_else(|| Error::DbUnavailable("chain db is None".to_string()))?;
-		let tx = Arc::new(lmdb_zero::ReadTransaction::new(self.env.clone())?);
+		let tx = Arc::new(lmdb_zero::ReadTransaction::new(Arc::clone(&resize_guard))?);
 		let cursor = tx.cursor(db.clone())?;
 		Ok(PrefixIterator::new_owned_read(
 			tx,
@@ -454,8 +456,8 @@ impl Store {
 
 	/// Builds a new read only batch to be used with this store.
 	pub fn batch_read(&self) -> Result<Batch<'_>, Error> {
-		let resize_guard = self.resize_lock.read();
-		let tx = lmdb_zero::ReadTransaction::new(self.env.clone())?;
+		let resize_guard = self.read_env()?;
+		let tx = lmdb_zero::ReadTransaction::new(Arc::clone(&resize_guard))?;
 		Ok(Batch {
 			store: self,
 			tx_w: None,
@@ -470,8 +472,8 @@ impl Store {
 		if self.needs_resize()? {
 			self.do_resize()?;
 		}
-		let resize_guard = self.resize_lock.read();
-		let tx = lmdb_zero::WriteTransaction::new(self.env.clone())?;
+		let resize_guard = self.read_env()?;
+		let tx = lmdb_zero::WriteTransaction::new(Arc::clone(&resize_guard))?;
 		Ok(Batch {
 			store: self,
 			tx_w: Some(tx),
@@ -486,7 +488,7 @@ pub struct Batch<'a> {
 	store: &'a Store,
 	tx_w: Option<lmdb_zero::WriteTransaction<'a>>,
 	tx_r: Option<lmdb_zero::ReadTransaction<'a>>,
-	_resize_guard: Option<RecursiveRwLockReadGuard<'a, ()>>,
+	_resize_guard: Option<EnvGuard<'a>>,
 }
 
 impl<'a> Batch<'a> {
@@ -715,7 +717,7 @@ where
 	prefix: Vec<u8>,
 	seek_key: Vec<u8>,
 	deserialize: F,
-	_resize_guard: Option<RecursiveRwLockReadGuard<'txn, ()>>,
+	_resize_guard: Option<EnvGuard<'txn>>,
 }
 
 enum PrefixIteratorTransaction<'txn, 'env> {
@@ -791,7 +793,7 @@ where
 	fn new_owned_read(
 		tx: Arc<lmdb_zero::ReadTransaction<'static>>,
 		cursor: lmdb_zero::Cursor<'txn, 'static>,
-		resize_guard: Option<RecursiveRwLockReadGuard<'txn, ()>>,
+		resize_guard: Option<EnvGuard<'txn>>,
 		prefix: &[u8],
 		deserialize: F,
 	) -> PrefixIterator<'txn, 'env, F, T> {
@@ -810,8 +812,6 @@ where
 const SEP: u8 = b':';
 
 use mwc_crates::byteorder::{BigEndian, WriteBytesExt};
-
-
 
 /// Build a db key from a prefix and a byte vector identifier.
 pub fn to_key<K: AsRef<[u8]>>(prefix: u8, k: K) -> Vec<u8> {
@@ -842,3 +842,71 @@ pub fn u64_to_key(prefix: u8, val: u64) -> Result<Vec<u8>, Error> {
 	Ok(res)
 }
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[cfg(all(unix, target_pointer_width = "64"))]
+	#[test]
+	fn failed_remap_disables_all_store_versions_until_recreated() -> Result<(), Error> {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = mwc_crates::tempfile::tempdir()?;
+		let path = dir.path().to_str().unwrap();
+		let mut store = Store::new(0, path, None, None, None)?;
+		let legacy = store.with_version(0, ProtocolVersion(2));
+		let batch = store.batch_write()?;
+		batch.put(b"key", b"value")?;
+		batch.commit()?;
+
+		// On Unix without WRITEMAP, LMDB maps the file without extending it.
+		// Request more than the user address space so mmap rejects the resize.
+		store.alloc_chunk_size = 1usize << 63;
+		assert!(matches!(store.do_resize(), Err(Error::LmdbErr(_))));
+
+		for view in [&store, &legacy] {
+			assert!(matches!(view.open(), Err(Error::DbUnavailable(_))));
+			assert!(matches!(view.needs_resize(), Err(Error::DbUnavailable(_))));
+			assert!(matches!(view.do_resize(), Err(Error::DbUnavailable(_))));
+			assert!(matches!(view.batch_read(), Err(Error::DbUnavailable(_))));
+			assert!(matches!(view.batch_write(), Err(Error::DbUnavailable(_))));
+			assert!(matches!(view.exists(b"key"), Err(Error::DbUnavailable(_))));
+			assert!(matches!(
+				view.get_ser::<ProtocolVersion>(b"key"),
+				Err(Error::DbUnavailable(_))
+			));
+			assert!(matches!(
+				view.iter(b"k", |_, _| Ok(())),
+				Err(Error::DbUnavailable(_))
+			));
+		}
+
+		drop(legacy);
+		drop(store);
+		let recreated = Store::new(0, path, None, None, None)?;
+		assert!(recreated.exists(b"key")?);
+		Ok(())
+	}
+
+	#[test]
+	fn successful_resize_preserves_data_across_store_versions() -> Result<(), Error> {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let dir = mwc_crates::tempfile::tempdir()?;
+		let mut store = Store::new(0, dir.path().to_str().unwrap(), None, None, None)?;
+		let legacy = store.with_version(0, ProtocolVersion(2));
+		let batch = legacy.batch_write()?;
+		batch.put(b"before", b"value")?;
+		batch.commit()?;
+
+		// Force real growth on the next write without filling the map.
+		let original_size = store.read_env()?.info()?.mapsize;
+		store.alloc_chunk_size = original_size + ALLOC_CHUNK_SIZE_DEFAULT_TEST;
+		assert!(store.needs_resize()?);
+		let batch = store.batch_write()?;
+		batch.put(b"after", b"value")?;
+		batch.commit()?;
+		assert!(legacy.read_env()?.info()?.mapsize > original_size);
+		assert!(store.batch_read()?.exists(b"before")?);
+		assert!(legacy.exists(b"after")?);
+		Ok(())
+	}
+}

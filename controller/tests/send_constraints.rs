@@ -5,7 +5,7 @@ use mwc_wallet_api::Owner;
 use mwc_wallet_controller::command::{self, SendArgs};
 use mwc_wallet_impls::test_framework::{self, LocalWalletClient};
 use mwc_wallet_libwallet::types::TxSession;
-use mwc_wallet_libwallet::{InitTxArgs, wallet_lock};
+use mwc_wallet_libwallet::{Error, InitTxArgs, wallet_lock};
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_core::core::Transaction;
 use mwc_wallet_util::mwc_crates::serde_json;
@@ -53,7 +53,7 @@ fn send_constraints_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 		.path;
 	let (_, _, outputs) = api.retrieve_outputs(mask.as_ref(), false, true, None)?;
 	let coin = outputs.iter().min_by_key(|o| o.output.height).unwrap();
-	let allowed = HashSet::from([mwc_wallet_util::mwc_util::to_hex(&coin.commit.0)]);
+	let coin_hex = mwc_wallet_util::mwc_util::to_hex(&coin.commit.0);
 	let excluded: HashSet<String> = outputs
 		.iter()
 		.filter(|o| o.output.key_id != coin.output.key_id)
@@ -92,6 +92,32 @@ fn send_constraints_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 		mwc_wallet_util::mwc_core::libtx::tx_fee(0, 1, 2, 1)?,
 		"quote must include the recipient and the change output"
 	);
+
+	// An uppercase exclusion must override an explicit lowercase selection.
+	let mut restricted = InitTxArgs {
+		outputs: Some(HashSet::from([coin_hex.clone()])),
+		excluded_outputs: HashSet::from([coin_hex.to_ascii_uppercase()]),
+		..init.clone()
+	};
+	assert!(matches!(
+		api.init_send_tx(mask.as_ref(), None, &restricted, 1),
+		Err(Error::NotEnoughFunds { available: 0, .. })
+	));
+
+	// The same uppercase commitment is valid on its own as an allowed input.
+	restricted.outputs = Some(HashSet::from([coin_hex.to_ascii_uppercase()]));
+	restricted.excluded_outputs.clear();
+	assert_eq!(
+		api.init_send_tx(mask.as_ref(), None, &restricted, 1)?
+			.amount,
+		coin.output.value
+	);
+	restricted.excluded_outputs.insert("invalid".to_owned());
+	assert!(matches!(
+		api.init_send_tx(mask.as_ref(), None, &restricted, 1),
+		Err(Error::HexError(_))
+	));
+
 	init.estimate_only = Some(false);
 	for (slate_version, late_lock) in [(None, false), (Some(4), false), (Some(4), true)] {
 		init.target_slate_version = slate_version;
@@ -155,7 +181,7 @@ fn send_constraints_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 		);
 		assert!(session.is_empty());
 		init.outputs = None;
-		init.excluded_outputs.extend(allowed.iter().cloned());
+		init.excluded_outputs.insert(coin_hex.clone());
 		assert!(
 			api.init_send_tx(mask.as_ref(), Some(&mut session), &init, 1)
 				.is_err()

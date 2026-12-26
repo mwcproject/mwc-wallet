@@ -799,6 +799,10 @@ impl TxProof {
 			tor_sender_signature: None,
 		};
 
+		// We intentionally drop the peer's slate JSON (third value) without
+		// zeroizing it. Amounts, messages and transaction offsets may be private,
+		// but the slate format carries no wallet seed or private signing keys.
+		// TxProof::drop wipes the separately stored message decryption key.
 		let (_, slate, _) = proof.verify_extract(context_id, secp, Some(expected_destination))?;
 
 		Ok((slate, proof))

@@ -827,6 +827,90 @@ fn ttl_cancel_matching_entries_is_atomic_on_staging_error(
 }
 
 #[test]
+fn db_cancel_after_coinbase_deduplication() -> Result<(), mwc_wallet_controller::Error> {
+	let test_dir = "test_output/cancel_after_coinbase_deduplication";
+	setup(test_dir);
+	let (proxy, chain, wallet, mask, slate) = send_and_lock(test_dir)?;
+	let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+	mwc_wallet_controller::controller::owner_single_use(
+		Some(wallet),
+		mask.as_ref(),
+		None,
+		|api, m| {
+			let input = api
+				.retrieve_outputs(m, true, false, None)?
+				.2
+				.into_iter()
+				.find(|o| o.output.is_coinbase && o.output.status == OutputStatus::Locked)
+				.expect("the unposted send must lock a mined output");
+			let coin = &input.output;
+			let spender_id = coin.tx_log_entry.unwrap();
+			let creator_id = {
+				wallet_lock!(api.wallet_inst, w);
+				let mut creator = w
+					.tx_log_iter()?
+					.find(|tx| {
+						tx.tx_type == TxLogEntryType::ConfirmedCoinbase
+							&& tx.output_commits.contains(&input.commit)
+					})
+					.unwrap();
+				let creator_id = creator.id;
+				assert_ne!(creator_id, spender_id);
+				// Model duplicate reward history in an older wallet.
+				let mut batch = w.batch(&secp, m)?;
+				creator.id = batch.next_tx_log_id(&coin.root_key_id)?;
+				batch.save_tx_log_entry(creator, &coin.root_key_id)?;
+				batch.commit()?;
+				creator_id
+			};
+
+			api.scan(m, Some(1), None, false)?;
+			{
+				wallet_lock!(api.wallet_inst, w);
+				let mut stored = w.get(&coin.key_id, &coin.mmr_index)?;
+				assert_eq!(stored.status, OutputStatus::Locked);
+				assert_eq!(stored.tx_log_entry, Some(spender_id));
+				let creators: Vec<_> = w
+					.tx_log_iter()?
+					.filter(|tx| {
+						tx.tx_type == TxLogEntryType::ConfirmedCoinbase
+							&& tx.output_commits.contains(&input.commit)
+					})
+					.map(|tx| tx.id)
+					.collect();
+				assert_eq!(creators, vec![creator_id]);
+
+				// A previous scan may already have removed the duplicate and
+				// persisted the creator ID in place of the lock owner.
+				stored.tx_log_entry = Some(creator_id);
+				let mut batch = w.batch(&secp, m)?;
+				batch.save(stored)?;
+				batch.commit()?;
+			}
+			api.scan(m, Some(1), None, false)?;
+			{
+				wallet_lock!(api.wallet_inst, w);
+				let repaired = w.get(&coin.key_id, &coin.mmr_index)?;
+				assert_eq!(repaired.status, OutputStatus::Locked);
+				assert_eq!(repaired.tx_log_entry, Some(spender_id));
+			}
+
+			api.cancel_tx(m, None, Some(slate.id))?;
+			wallet_lock!(api.wallet_inst, w);
+			assert_eq!(
+				w.get(&coin.key_id, &coin.mmr_index)?.status,
+				OutputStatus::Unspent
+			);
+			Ok(())
+		},
+	)?;
+	proxy.stop()?;
+	drop(chain);
+	clean_output_dir(test_dir);
+	Ok(())
+}
+
+#[test]
 fn db_cancel_with_uncached_commits() {
 	let test_dir = "test_output/cancel_with_uncached_commits";
 	setup(test_dir);

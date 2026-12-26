@@ -1032,7 +1032,9 @@ where
 	///
 	/// `estimate_only: Some(true)` is rejected. For a fee estimate, call `init_send_tx`
 	/// with the invoice amount and `estimate_only: Some(true)`. When `outputs` is provided,
-	/// only those outputs may fund the invoice, including its fees.
+	/// only those outputs may fund the invoice, including its fees. Entries in
+	/// `excluded_outputs` are always excluded, even if also listed in `outputs`.
+	/// If `fixed_fee` is supplied, the payment must use that exact fee or fail.
 	/// `payment_proof_recipient_address: Some(_)` is rejected because invoice payment
 	/// proofs are unsupported.
 	///

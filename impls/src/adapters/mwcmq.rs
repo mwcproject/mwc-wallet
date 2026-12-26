@@ -1579,6 +1579,9 @@ fn serialize_mqs_listener_signature(signature: &EcdsaSignature) -> String {
 	mwc_wallet_util::mwc_util::to_hex(&signature[..])
 }
 
+/// We trust the configured MQS server. For both slate and swap sends, we
+/// intentionally rely on the client's per-read timeout so an overloaded
+/// server can take longer to finish the response as long as data keeps arriving.
 fn read_mqs_response(response: impl Read) -> io::Result<String> {
 	let mut bytes = Vec::new();
 	response
@@ -1913,6 +1916,10 @@ impl MWCMQSBroker {
 			Error::LibWallet(format!("Unable to serialize challenge signature, {}", e))
 		})?;
 
+		// We trust the configured MQS server. A slow response likely means
+		// the server is overloaded or otherwise struggling. We intentionally
+		// allow 120 seconds per read so the full response can take longer
+		// as long as data keeps arriving.
 		let client = build_mwcmqs_client(Duration::from_secs(120))
 			.map_err(|e| Error::GenericError(format!("Failed to build a client, {}", e)))?;
 

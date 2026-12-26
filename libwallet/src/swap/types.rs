@@ -1100,7 +1100,19 @@ impl ser::NetworkWriteable for Context {
 
 impl ser::NetworkReadable for Context {
 	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<Context, ser::Error> {
-		let data = Zeroizing::new(reader.read_bytes_len_prefix()?);
+		let len = reader.read_u64()?;
+		let len = match usize::try_from(len) {
+			Ok(len) if len <= ser::READ_CHUNK_LIMIT => len,
+			_ => {
+				return Err(ser::Error::TooLargeReadErr(format!(
+					"Swap context length {len} exceeds {} bytes",
+					ser::READ_CHUNK_LIMIT
+				)));
+			}
+		};
+		// Guard the buffer before reading so a partial read also wipes secret nonces.
+		let mut data = Zeroizing::new(vec![0u8; len]);
+		reader.read_into(data.as_mut_slice())?;
 		serde_json::from_slice(data.as_slice()).map_err(|e| {
 			ser::Error::CorruptedData(format!("Json to OutputData conversion failed, {}", e))
 		})
@@ -1906,6 +1918,27 @@ mod tests {
 					matches!(error, ser::Error::IOErr(e) if e.kind() == std::io::ErrorKind::WriteZero)
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn context_read_rejects_truncated_and_oversized_records() {
+		let json = include_bytes!("../../swap_test/context_buy.json");
+		let mut encoded = (json.len() as u64).to_be_bytes().to_vec();
+		encoded.extend_from_slice(json);
+		for length in [7, encoded.len() - 1] {
+			assert!(matches!(
+				ser::deserialize_network_default::<Context, _>(0, &mut &encoded[..length], true),
+				Err(ser::Error::IOErr(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+			));
+		}
+
+		for length in [ser::READ_CHUNK_LIMIT as u64 + 1, u64::MAX] {
+			let prefix = length.to_be_bytes();
+			assert!(matches!(
+				ser::deserialize_network_default::<Context, _>(0, &mut &prefix[..], true),
+				Err(ser::Error::TooLargeReadErr(_))
+			));
 		}
 	}
 

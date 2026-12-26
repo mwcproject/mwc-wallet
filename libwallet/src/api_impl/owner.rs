@@ -437,8 +437,17 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
+	// API callers can supply either hex case. Match the wallet's canonical
+	// encoding and reject malformed restrictions before selecting any inputs.
+	let normalize = |set: &HashSet<String>| -> Result<HashSet<String>, Error> {
+		set.iter()
+			.map(|s| Commitment::from_hex(secp, s)?.to_hex(secp))
+			.collect()
+	};
+	let excluded = normalize(excluded)?;
+	let allowed = allowed.as_ref().map(normalize).transpose()?;
 	if excluded.is_empty() {
-		return Ok(allowed.clone());
+		return Ok(allowed);
 	}
 	let keychain = w.keychain(secp, mask)?;
 	let mut permitted = HashSet::new();
@@ -1170,13 +1179,21 @@ where
 	let compact_invoice_output_remains_omitted =
 		compact_invoice_output_omitted && initial_context.is_none();
 
+	let permitted_outputs = permitted_send_outputs(
+		w,
+		secp,
+		keychain_mask,
+		&parent_key_id,
+		&args.outputs,
+		&args.excluded_outputs,
+	)?;
 	let mut context = tx::add_inputs_to_slate_round_1(
 		&mut *w,
 		secp,
 		keychain_mask,
 		&mut ret_slate,
 		&args.min_fee,
-		None,
+		args.fixed_fee,
 		args.minimum_confirmations,
 		args.max_outputs,
 		args.num_change_outputs,
@@ -1187,7 +1204,7 @@ where
 		false,
 		#[cfg(feature = "test-support")]
 		use_test_rng,
-		&args.outputs,
+		&permitted_outputs,
 		1,
 		args.exclude_change_outputs.unwrap_or(false),
 		args.minimum_confirmations_change_outputs,

@@ -1567,10 +1567,9 @@ fn select_active_output_spender_log_id(
 	}
 }
 
-/// Choose the transaction-log association for a coinbase output whose missing
-/// creation record is being rebuilt. A pending spender owns the output's single
-/// association slot while it is locked; the new creator remains discoverable
-/// through its recorded output commitment.
+/// Choose the association when rebuilding or deduplicating coinbase history.
+/// A pending spender owns the lock. The creator remains discoverable through
+/// its recorded output commitment.
 fn repaired_coinbase_output_log_id(
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 	parent_key_id: &Identifier,
@@ -3670,9 +3669,8 @@ fn validate_outputs_ownership(
 		let (out_active, out_cancelled) =
 			transaction_uuid_state_counts(&w_out.tx_output_uuid, transactions);
 
-		// Commit can belong to 1 transaction only. Other wise it is a transaction issue.
-		// Fortunatelly transaction issue doesn't affect the balance of send logic.
-		// So we can just report to user that he can't trust the transactions Data
+		// Choose which creator to keep separately from who owns the lock.
+		let mut coinbase_creator_id = None;
 		if out_active > 1 {
 			// If it is mining transaction with a single output, we can fix that.
 
@@ -3694,10 +3692,7 @@ fn validate_outputs_ownership(
 									.to_owned(),
 							)
 						})?;
-				if w_out.output.tx_log_entry != Some(canonical.id) {
-					w_out.output.tx_log_entry = Some(canonical.id);
-					w_out.updated = true;
-				}
+				coinbase_creator_id = Some(canonical.id);
 				for tx_uuid in collided_coinbase_txs {
 					if tx_uuid != canonical {
 						duplicated_coinbase_tx_ids.insert(tx_uuid);
@@ -3712,6 +3707,16 @@ fn validate_outputs_ownership(
 					false,
 				);
 			}
+		} else if w_out.output.is_coinbase && in_active > 0 && w_out.output.is_spendable() {
+			// An older scan may have removed the duplicate but saved its surviving
+			// creator as the lock owner. Only repair a known account-local creator.
+			coinbase_creator_id = w_out.tx_output_uuid.iter().find_map(|uuid| {
+				let tx = &transactions.get(uuid)?.tx_log;
+				(tx.tx_type == TxLogEntryType::ConfirmedCoinbase
+					&& tx.parent_key_id == w_out.output.root_key_id
+					&& Some(tx.id) == w_out.output.tx_log_entry)
+					.then_some(tx.id)
+			});
 		}
 
 		if in_active > 1 {
@@ -3782,6 +3787,23 @@ fn validate_outputs_ownership(
 				if out_active == 0 && out_cancelled > 0 {
 					recover_first_cancelled(client, &w_out.tx_output_uuid, transactions, session)?;
 				}
+			}
+		}
+
+		if let Some(creator_id) = coinbase_creator_id {
+			let log_id = if w_out.output.status == OutputStatus::Locked {
+				repaired_coinbase_output_log_id(
+					transactions,
+					&w_out.output.root_key_id,
+					&w_out.commit,
+					creator_id,
+				)?
+			} else {
+				creator_id
+			};
+			if w_out.output.tx_log_entry != Some(log_id) {
+				w_out.output.tx_log_entry = Some(log_id);
+				w_out.updated = true;
 			}
 		}
 	}

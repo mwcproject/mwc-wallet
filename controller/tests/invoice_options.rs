@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Invoice payments must reject unsupported options and respect explicit coin selection.
+//! Invoice payments must respect coin selection and approved fees in both owner APIs.
 
 #![cfg(feature = "test-support")]
 
@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::ops::DerefMut;
 use std::sync::Arc;
 
-use mwc_wallet_api::{Owner, OwnerRpcV3, Token};
+use mwc_wallet_api::{Owner, OwnerRpcV2, OwnerRpcV3, Token};
 use mwc_wallet_impls::test_framework::{self, LocalWalletClient};
 use mwc_wallet_libwallet::api_impl::owner;
 use mwc_wallet_libwallet::proof::proofaddress::ProvableAddress;
@@ -31,6 +31,7 @@ use mwc_wallet_libwallet::{
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_core::consensus::MWC_FIRST_GROUP_REWARD;
 use mwc_wallet_util::mwc_core::core::Transaction;
+use mwc_wallet_util::mwc_core::libtx::tx_fee;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_util::ToHex;
 
@@ -44,7 +45,10 @@ fn assert_option_rejected(error: Error, reason: &str) {
 	);
 }
 
-fn invoice_options_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
+fn invoice_options_test_impl(
+	test_dir: &str,
+	use_v3: bool,
+) -> Result<(), mwc_wallet_controller::Error> {
 	let tx_pool: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
 	let mut wallet_proxy = common::create_wallet_proxy(test_dir.into(), tx_pool.clone());
 	let chain = wallet_proxy.chain.clone();
@@ -56,7 +60,7 @@ fn invoice_options_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller
 		"payer",
 		None,
 		&mut wallet_proxy,
-		true
+		use_v3
 	);
 	create_wallet_and_add!(
 		issuer_client,
@@ -111,6 +115,9 @@ fn invoice_options_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller
 			VersionedSlate::into_version_plain(0, &invoice, SlateVersion::V3)?
 		};
 		let rpc_process = |args| {
+			if !use_v3 {
+				return OwnerRpcV2::process_invoice_tx(&payer, versioned.clone(), args);
+			}
 			OwnerRpcV3::process_invoice_tx(
 				&payer,
 				Token {
@@ -214,6 +221,27 @@ fn invoice_options_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller
 			);
 			assert_eq!(snapshot()?, before);
 		}
+
+		// Excluding either one or both allowed coins leaves too little for the fee.
+		args.outputs = Some(selected.clone());
+		for excluded in [
+			HashSet::from([eligible[0].commit.to_hex()]),
+			selected.clone(),
+		] {
+			args.excluded_outputs = excluded;
+			assert!(matches!(
+				rpc_process(args.clone()),
+				Err(Error::NotEnoughFunds { .. })
+			));
+			assert_eq!(snapshot()?, before);
+		}
+
+		// The invoice needs two inputs, the issuer output and one change output.
+		args.excluded_outputs.clear();
+		let minimum_fee = tx_fee(0, 2, 2, 1)?;
+		args.fixed_fee = Some(minimum_fee - 1);
+		assert!(matches!(rpc_process(args.clone()), Err(Error::Fee(_))));
+		assert_eq!(snapshot()?, before);
 		{
 			wallet_inst!(payer_wallet, w);
 			assert!(matches!(
@@ -222,9 +250,18 @@ fn invoice_options_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller
 			));
 		}
 
-		args.outputs = Some(selected.clone());
+		// A higher approved fee must be preserved even when the minimum is lower.
+		let approved_fee = tx_fee(0, 1, 2, 1)?;
+		assert!(approved_fee > minimum_fee);
+		args.fixed_fee = Some(approved_fee);
+		if compact {
+			// Exclusions also apply without an explicit list of permitted coins.
+			args.outputs = None;
+			args.excluded_outputs = eligible.iter().skip(2).map(|o| o.commit.to_hex()).collect();
+		}
 		let (paid, _, _) =
 			issuer.decrypt_versioned_slate(issuer_mask.as_ref(), rpc_process(args)?)?;
+		assert_eq!(paid.fee, approved_fee);
 		let actual: HashSet<_> = paid
 			.tx_or_err()?
 			.inputs()
@@ -261,6 +298,8 @@ fn invoice_options_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller
 fn invoice_options() {
 	let test_dir = "test_output/invoice_options";
 	common::setup(test_dir);
-	invoice_options_test_impl(test_dir).unwrap();
-	common::clean_output_dir(test_dir);
+	for use_v3 in [false, true] {
+		invoice_options_test_impl(test_dir, use_v3).unwrap();
+		common::clean_output_dir(test_dir);
+	}
 }

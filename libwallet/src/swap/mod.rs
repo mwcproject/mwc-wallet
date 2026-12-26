@@ -545,7 +545,7 @@ mod tests {
 				let tx = request
 					.validation_transaction(0, &secp)
 					.map_err(crate::Error::Node)?;
-				request.check_balance(&tx, &secp, result);
+				request.check_balance(&tx, &secp, result)?;
 				result.valid_from_height = tx.lock_height();
 				let available = dependencies.check(request, result);
 				if !request.allow_future_height && result.valid_from_height > state.height + 1 {
