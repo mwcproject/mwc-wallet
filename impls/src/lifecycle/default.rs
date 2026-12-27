@@ -590,59 +590,21 @@ where
 				data_dir_name, e
 			))
 		})?;
-		let orig_mnemonic = orig_wallet_seed
+		// Refuse to rewrite a seed that has no valid mnemonic.
+		orig_wallet_seed
 			.to_mnemonic()
 			.map_err(|e| Error::Lifecycle(format!("Error recovering mnemonic, {}", e)))?;
 
-		// Back up existing seed, and keep track of filename as we're deleting it
-		// once the password change is confirmed
-		let backup_name = WalletSeed::backup_seed(data_dir_name).map_err(|e| {
-			Error::Lifecycle(format!("Error temporarily backing up existing seed, {}", e))
-		})?;
-
-		// Delete seed file
-		WalletSeed::delete_seed_file(data_dir_name).map_err(|e| {
+		// The new seed file is checked and then renamed over the old one, so
+		// the active seed file is never missing and a failure leaves the old
+		// file in place.
+		WalletSeed::rewrite_file(data_dir_name, &orig_wallet_seed, new).map_err(|e| {
 			Error::Lifecycle(format!(
-				"Unable to delete seed file {} for password change, {}",
+				"Unable to write the replacement seed file {} during password change, {}",
 				data_dir_name, e
 			))
 		})?;
-
-		// Init a new file
-		WalletSeed::init_file(
-			data_dir_name,
-			0,
-			Some(orig_mnemonic),
-			new.clone(),
-			false,
-			#[cfg(feature = "test-support")]
-			false,
-		)
-		.map_err(|e| {
-			Error::Lifecycle(format!(
-				"Unable to create the replacement seed file {} during password change, {}",
-				data_dir_name, e
-			))
-		})?;
-		info!("Wallet seed file created");
-
-		let new_wallet_seed = WalletSeed::from_file(&data_dir_name, new).map_err(|e| {
-			Error::Lifecycle(format!(
-				"Error opening wallet seed file {}, {}",
-				data_dir_name, e
-			))
-		})?;
-
-		if orig_wallet_seed != new_wallet_seed {
-			let msg =
-				"New and Old wallet seeds are not equal on password change, not removing backups."
-					.to_string();
-			return Err(Error::Lifecycle(msg));
-		}
-		// Removing
-		info!("Password change confirmed, removing old seed file.");
-		mwc_wallet_util::file::remove_file_and_sync_parent(backup_name)
-			.map_err(|e| Error::IO(format!("Failed to durably remove old seed file, {}", e)))?;
+		info!("Password change confirmed");
 
 		Ok(())
 	}
