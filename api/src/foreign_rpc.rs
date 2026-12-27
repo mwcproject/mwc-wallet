@@ -1551,11 +1551,14 @@ pub fn run_doctest_foreign(
 			args.slatepack_recipient = Some(w2_slatepack_address.clone());
 		}
 
+		// Some receive examples reuse this sample send's deterministic UUID.
+		// Keep the sample in memory so the wallet won't treat an independent
+		// request as a self-transfer against a saved sender context.
 		let slate = api_impl::owner::init_send_tx(
 			&mut **w,
 			&mut secp,
 			(&mask1).as_ref(),
-			&mut None,
+			&mut Some(&mut TxSession::new()),
 			&args,
 			true,
 			1,

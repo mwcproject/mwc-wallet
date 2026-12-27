@@ -1435,8 +1435,48 @@ impl WalletTxInfo {
 		Ok(())
 	}
 
-	// read all commit from the transaction tx.
+	/// Merge a stored transaction into this log entry before checking its kernel.
 	pub fn add_transaction(&mut self, tx: Transaction) -> Result<(), Error> {
+		// 1. A send and a receive can share a UUID and therefore a file.
+		// Check the receive's own commitments before importing anything from it.
+		// Legacy logs with no recorded commitments lack evidence of a mismatch,
+		// so preserve their existing scan behavior.
+		if matches!(
+			self.tx_log.tx_type,
+			TxLogEntryType::TxReceived
+				| TxLogEntryType::TxReceivedCancelled
+				| TxLogEntryType::TxReverted
+		) && !self.tx_log.output_commits.is_empty()
+			&& !self.tx_log.outputs_in_transaction(&tx)
+		{
+			// 2. An older wallet may have copied the file's kernel into this
+			// receive. Only remove that exact kernel. A different kernel may
+			// independently identify a real payment.
+			if tx
+				.kernels()
+				.iter()
+				.any(|k| Some(k.excess) == self.tx_log.kernel_excess)
+			{
+				warn!(
+					"Ignoring stored transaction missing receive outputs for {}",
+					self.tx_uuid.uuid_str
+				);
+				// 3. Withdraw the unsupported confirmation and file reference.
+				// The sender's entry and transaction file remain intact. Mark
+				// this entry for saving even if the scan finds no other changes.
+				self.tx_log.kernel_excess = None;
+				self.tx_log.confirmed = false;
+				self.tx_log.confirmation_ts = None;
+				self.tx_log.stored_tx = None;
+				self.updated = true;
+			}
+			// 4. Stop before importing unrelated inputs and change. Otherwise
+			// the later output check could mistake change for a received payment.
+			return Ok(());
+		}
+
+		// 5. For a matching self-transfer, keep the full transaction available
+		// for reconciliation while owned_output_commit stays account-specific.
 		for input in tx.inputs_committed()? {
 			let input = input?;
 			self.input_commit.insert(mwc_util::to_hex(&input.0));
@@ -1447,11 +1487,8 @@ impl WalletTxInfo {
 			self.output_commit.insert(mwc_util::to_hex(&output.0));
 		}
 
-		// We have !tx_log.confirmed here because of Account to account transfer issue
-		// By some reasons Send and receive getting different kernels. As a result Send TxLig has wrong kernel
-		// We check is_cancelled because we want to minimize IOs.
-		// As a result, if this issues happen, user cancel tx, it will not be uncancelled. We accept that because failure is not very
-		// critical and user not expected to destroy it's own data.
+		// 6. A self-transfer may have a provisional kernel from before both
+		// parties signed. Fill a missing kernel or refresh a pending one.
 		if self.tx_log.kernel_excess.is_none()
 			|| (!self.tx_log.confirmed && !self.tx_log.is_cancelled_reverted())
 		{
@@ -3978,8 +4015,7 @@ fn collect_output_consistency_evidence<'a>(
 	evidence_by_commit
 }
 
-// consistency checking. Report is we found any discrepancy, so users can do the check or restore.
-// Here not much what we can do because full node scan or restore from the seed is required.
+// Reconcile each output after validating the transaction and its kernel.
 fn validate_consistancy(
 	outputs: &mut HashMap<String, WalletOutputInfo>,
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
@@ -4000,6 +4036,9 @@ fn validate_consistancy(
 				&& evidence.has_unconfirmed_output_reference
 				&& out.output.status == OutputStatus::Spent
 			{
+				// A repaired receive may be the only reason this output looked
+				// spent. With no confirmed reference left, Reverted displays
+				// zero confirmations and keeps the output out of coin selection.
 				out.output.status = OutputStatus::Reverted;
 				out.updated = true;
 			}
@@ -5432,6 +5471,77 @@ mod scan_consistency_tests {
 		let tx_uuid = TxUuidPlus::new(uuid.to_owned(), id, mwc_util::to_hex(&parent.to_bytes()));
 		let tx_info = WalletTxInfo::new(tx_uuid.clone(), tx_log);
 		(tx_uuid, tx_info)
+	}
+
+	#[test]
+	fn stored_transaction_only_confirms_its_own_receive_outputs() {
+		use mwc_wallet_util::mwc_core::core::transaction::{Output, OutputFeatures, TxKernel};
+
+		// The stored transaction contains output 2. Output 3 belongs only
+		// to the unrelated receive record with the same UUID.
+		let mut tx = Transaction::empty();
+		let mut kernel = TxKernel::empty().unwrap();
+		kernel.excess = test_commitment(1);
+		tx.body.kernels.push(kernel);
+		tx.body.outputs.push(Output::new(
+			OutputFeatures::Plain,
+			test_commitment(2),
+			pedersen::RangeProof::zero(),
+		));
+		let receive = |tag| {
+			test_wallet_tx(
+				&Identifier::zero(),
+				1,
+				"shared-uuid",
+				TxLogEntryType::TxReceived,
+				vec![test_commitment(tag)],
+			)
+			.1
+		};
+
+		// A fresh receive must not inherit the unrelated kernel or outputs.
+		let mut unrelated = receive(3);
+		unrelated.add_transaction(tx.clone()).unwrap();
+		assert!(unrelated.tx_log.kernel_excess.is_none());
+		assert_eq!(unrelated.output_commit, unrelated.owned_output_commit);
+
+		// Preserve an independent receiver kernel even when the file is unrelated.
+		let mut independent = receive(3);
+		independent.tx_log.kernel_excess = Some(test_commitment(4));
+		independent.add_transaction(tx.clone()).unwrap();
+		assert_eq!(independent.tx_log.kernel_excess, Some(test_commitment(4)));
+		assert!(!independent.updated);
+
+		// Repair an active record that already inherited the wrong kernel.
+		unrelated.tx_log.kernel_excess = Some(kernel.excess);
+		unrelated.tx_log.confirmed = true;
+		unrelated.tx_log.confirmation_ts = Some(Utc::now());
+		unrelated.tx_log.stored_tx = Some("shared-uuid.mwctx".to_owned());
+		unrelated.add_transaction(tx.clone()).unwrap();
+		assert!(unrelated.updated);
+		assert!(!unrelated.tx_log.confirmed);
+		assert!(unrelated.tx_log.kernel_excess.is_none());
+		assert!(unrelated.tx_log.confirmation_ts.is_none());
+		assert!(unrelated.tx_log.stored_tx.is_none());
+
+		// Run the normal consistency pass on a previously misclassified
+		// output. Its old Spent status must no longer produce confirmations.
+		let commit = mwc_util::to_hex(&test_commitment(3).0);
+		let mut output = test_wallet_output_info(&commit, OutputStatus::Spent, false);
+		output.output.mmr_index = None;
+		assert!(output.output.num_confirmations(10) > 0);
+		let mut outputs = HashMap::from([(commit.clone(), output)]);
+		let transactions = HashMap::from([(unrelated.tx_uuid.clone(), unrelated)]);
+		validate_consistancy(&mut outputs, &transactions);
+		let repaired = &outputs[&commit].output;
+		assert_eq!(repaired.status, OutputStatus::Reverted);
+		assert_eq!(repaired.num_confirmations(10), 0);
+		assert!(!repaired.eligible_to_spend(10, 0));
+
+		// A genuine self-transfer still recovers its kernel from the file.
+		let mut matching = receive(2);
+		matching.add_transaction(tx).unwrap();
+		assert_eq!(matching.tx_log.kernel_excess, Some(kernel.excess));
 	}
 
 	#[test]

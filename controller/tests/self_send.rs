@@ -101,7 +101,7 @@ fn self_send_test_impl(
 		mask1,
 		None,
 		|api, m| {
-			let secp = mwc_wallet_util::mwc_crates::secp::Secp256k1::with_caps(
+			let mut secp = mwc_wallet_util::mwc_crates::secp::Secp256k1::with_caps(
 				mwc_wallet_util::mwc_crates::secp::ContextFlag::Commit,
 			)?;
 			let (wallet1_refreshed, wallet1_info) = api.retrieve_summary_info(m, true, 1)?;
@@ -168,6 +168,28 @@ fn self_send_test_impl(
 				wallet1.clone(),
 				mask1_i.clone(),
 				|api| {
+					if !use_sessions {
+						// A durable send is visible at receive time. Reject an
+						// incorrect credit before staging any receiver outputs.
+						let mut wrong_amount = request_slate.clone();
+						wrong_amount.amount += 1;
+						assert!(matches!(
+							api.receive_tx(
+								&mut receiver_session,
+								&wrong_amount,
+								None,
+								None,
+								None,
+								&Some("listener".to_string()),
+								None,
+								true,
+							),
+							Err(mwc_wallet_libwallet::Error::SlateValidation(_))
+						));
+						assert!(receiver_session.is_empty());
+						assert!(receiver_session.get_outputs().is_empty());
+					}
+					// The original cross-account transfer must still succeed.
 					let receive_result = api.receive_tx(
 						&mut receiver_session,
 						&request_slate,
@@ -220,6 +242,25 @@ fn self_send_test_impl(
 					},
 				)?;
 			}
+			// Even with a genuine matching receive, the sender's context only
+			// authorizes owner finalization. Exercise both ways of loading it.
+			{
+				wallet_lock!(api.wallet_inst, w);
+				assert!(matches!(
+					mwc_wallet_libwallet::foreign::finalize_invoice_tx(
+						&mut **w,
+						&mut secp,
+						m,
+						&mut get_session(&mut sender_session, use_sessions),
+						&slate,
+						false,
+						false,
+					),
+					Err(mwc_wallet_libwallet::Error::SlateValidation(message))
+						if message.contains("invoice issuer")
+				));
+			}
+			// Rejection must leave the send usable by its owner.
 			slate = api.finalize_tx(
 				m,
 				get_session(&mut sender_session, use_sessions),

@@ -361,8 +361,14 @@ where
 
 	context.initial_sec_key = context.sec_key.clone();
 
-	if !is_initiator {
-		// perform partial sig
+	if is_initiator {
+		// The recipient starts the exchange only when issuing an invoice.
+		// Record its locally generated UUID here for both ordinary and faucet
+		// invoices, before the payer sees the slate.
+		context.issued_invoice_id = Some(slate.id);
+	} else {
+		// A normal receive signs the sender's request. Its TxReceived entry
+		// gives the wallet no authority to finalize an invoice.
 		slate.fill_round_2(
 			wallet.get_context_id(),
 			secp,
@@ -786,12 +792,40 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	// Reading saved TxLogEntry
-	let mut tx = match tx_session {
+	let entry = finalization_entry(
+		wallet,
+		keychain_mask,
+		tx_session.as_deref(),
+		slate,
+		is_invoiced,
+	)?;
+	store_finalized_tx(wallet, secp, keychain_mask, tx_session, slate, entry)
+}
+
+/// Resolve the log entry once so invoice signing and storage use the same receive.
+pub(crate) fn finalization_entry<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
+	keychain_mask: Option<&SecretKey>,
+	tx_session: Option<&TxSession>,
+	slate: &Slate,
+	is_invoiced: bool,
+) -> Result<TxLogEntry, Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	// The local operation determines which side of a self-transfer to update.
+	let expected = if is_invoiced {
+		TxLogEntryType::TxReceived
+	} else {
+		TxLogEntryType::TxSent
+	};
+	let entry = match tx_session {
 		Some(tx_ses) => tx_ses
 			.get_tx_log_entry()
 			.clone()
-			.ok_or(Error::TransactionDoesntExist(slate.id.to_string()))?,
+			.ok_or_else(|| Error::TransactionDoesntExist(slate.id.to_string()))?,
 		None => {
 			let tx_vec = updater::retrieve_txs(
 				wallet,
@@ -805,31 +839,56 @@ where
 				None,
 				None,
 			)?;
-			let mut tx = None;
-			// don't want to assume this is the right tx, in case of self-sending
-			for t in tx_vec {
-				if t.tx_type == TxLogEntryType::TxSent && !is_invoiced {
-					tx = Some(t);
-					break;
-				}
-				if t.tx_type == TxLogEntryType::TxReceived && is_invoiced {
-					tx = Some(t);
-					break;
-				}
+			// A self-transfer can have both a send and a receive. Refuse to
+			// guess if more than one entry matches the requested side.
+			let mut matching = tx_vec.into_iter().filter(|t| t.tx_type == expected);
+			let entry = matching
+				.next()
+				.ok_or_else(|| Error::TransactionDoesntExist(slate.id.to_string()))?;
+			if matching.next().is_some() {
+				return Err(Error::SlateValidation(
+					"Ambiguous transaction log entries for finalization".to_owned(),
+				));
 			}
-			match tx {
-				Some(t) => t,
-				None => return Err(Error::TransactionDoesntExist(slate.id.to_string())),
-			}
+			entry
 		}
 	};
 
-	if tx.tx_slate_id.is_none() {
-		return Err(Error::GenericError(
-			"Transaction doesn't have stored tx slate id".to_string(),
+	// In-memory sessions bypass the database query. Enforce the same UUID
+	// and direction for both sources before attaching a kernel.
+	if entry.tx_slate_id != Some(slate.id) || entry.tx_type != expected {
+		return Err(Error::SlateValidation(
+			"Transaction log entry does not match the finalization request".to_owned(),
 		));
 	}
+	// The payer can add change. Every output credited to the issuer must
+	// still be present, and the credit must equal the restored invoice amount.
+	if is_invoiced
+		&& (entry.amount_credited != slate.amount
+			|| !entry.outputs_in_transaction(slate.tx_or_err()?))
+	{
+		return Err(Error::SlateValidation(
+			"Invoice transaction does not match the credited amount and outputs".to_owned(),
+		));
+	}
+	Ok(entry)
+}
 
+/// Attach the final kernel to the entry checked by `finalization_entry`.
+/// A second lookup by UUID could select a different side of a self-transfer.
+pub(crate) fn store_finalized_tx<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
+	secp: &Secp256k1,
+	keychain_mask: Option<&SecretKey>,
+	tx_session: &mut Option<&mut TxSession>,
+	slate: &Slate,
+	mut tx: TxLogEntry,
+) -> Result<(), Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
 	if slate.compact_slate {
 		tx.kernel_excess = Some(slate.calc_excess(secp)?);
 	} else {
@@ -845,6 +904,8 @@ where
 	}
 	tx.stored_tx = Some(format!("{}.mwctx", slate.id));
 
+	// Keep the transaction and its validated log entry together, whether
+	// the caller will commit a session later or we save directly here.
 	match tx_session {
 		Some(tx_ses) => {
 			tx_ses.set_tx_log_entry(tx);

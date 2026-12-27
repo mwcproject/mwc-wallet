@@ -746,8 +746,9 @@ where
 		}
 	}
 
-	// Save the aggsig context in our DB for when we
-	// recieve the transaction back
+	// A send and an issued invoice both use participant 0. Leave
+	// issued_invoice_id empty so this send must go through finalize_tx,
+	// where the wallet checks any payment proof the owner requested.
 	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxSent, 0);
 	t.tx_slate_id = Some(slate.id);
 	t.fee = Some(context.fee);
@@ -864,8 +865,8 @@ where
 		num_outputs,
 	)?;
 
-	// Save the aggsig context in our DB for when we
-	// recieve the transaction back
+	// add_output_to_slate recorded the invoice UUID alongside our output IDs.
+	// Keep that same context whether we stage the invoice or save it to disk.
 	match tx_session {
 		Some(tx_ses) => {
 			tx_ses.set_context_participant(context, 0);
@@ -1173,6 +1174,9 @@ where
 		))?,
 	};
 	if let Some(context) = initial_context.as_ref() {
+		// For a self-invoice, verify that we issued it before the payer
+		// selects coins. Then check the issuer's keys and original outputs.
+		context.validate_invoice_issuer(ret_slate.id)?;
 		ret_slate.validate_invoice_initial_context(secp, context)?;
 		validate_local_invoice_initial_transaction(&*w, secp, keychain_mask, &ret_slate, context)?;
 	}

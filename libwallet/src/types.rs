@@ -892,6 +892,10 @@ pub struct Context {
 	pub fee: u64,
 	/// keep track of the participant id
 	pub participant_id: usize,
+	/// Only local invoice issuance sets this field. Older private contexts
+	/// deserialize with None and must pass the legacy checks below.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) issued_invoice_id: Option<Uuid>,
 	/// Payment proof sender address derivation path, if needed
 	pub payment_proof_derivation_index: Option<u32>,
 	/// Address (public key string) of the payment proof recipient that was
@@ -945,8 +949,10 @@ pub struct Context {
 
 /// Context version one introduced durable aggregate-signature nonce binding.
 const NONCE_BINDING_CONTEXT_VERSION: u32 = 1;
+/// Version two binds invoice signing to local issuance.
+const INVOICE_BINDING_CONTEXT_VERSION: u32 = 2;
 /// Latest context invariant version understood by this wallet.
-pub(crate) const CURRENT_CONTEXT_VERSION: u32 = NONCE_BINDING_CONTEXT_VERSION;
+pub(crate) const CURRENT_CONTEXT_VERSION: u32 = INVOICE_BINDING_CONTEXT_VERSION;
 
 fn default_true() -> bool {
 	true
@@ -1039,6 +1045,8 @@ impl Context {
 			amount,
 			fee,
 			participant_id: participant_id,
+			// A fresh signing context has no invoice authority by default.
+			issued_invoice_id: None,
 			payment_proof_derivation_index: None,
 			payment_proof_recipient_address: None,
 			output_commits: vec![],
@@ -1078,6 +1086,8 @@ impl Context {
 			amount: slate.amount,
 			fee: slate.fee,
 			participant_id,
+			// Importing a send for locking never establishes invoice issuance.
+			issued_invoice_id: None,
 			payment_proof_derivation_index: None,
 			payment_proof_recipient_address: None,
 			output_commits: slate
@@ -1119,7 +1129,7 @@ impl Context {
 		match self.aggsig_challenge {
 			Some(existing) if existing == challenge => {
 				// A stored matching challenge proves safe reuse even for a version-zero
-				// context. Upgrade that legacy representation to the current invariant.
+				// context. Only upgrade the nonce invariant, not the invoice binding.
 				if self.context_version == 0 {
 					self.context_version = NONCE_BINDING_CONTEXT_VERSION;
 				}
@@ -1143,9 +1153,15 @@ impl Context {
 		}
 	}
 
-	/// Validate is Slate params a valid. It is not expected that other peer changing the slate params.
-	/// slate - response slate to process
+	/// Check the sender's terms before locking inputs or finalizing a send.
 	pub fn validate_slate(&self, slate: &Slate) -> Result<(), Error> {
+		// Keep the roles separate in both directions. An issuer's context
+		// belongs to the invoice finalizer even if the amounts happen to match.
+		if self.issued_invoice_id.is_some() {
+			return Err(Error::SlateValidation(
+				"Cannot use an invoice issuer context for a send".to_owned(),
+			));
+		}
 		if slate.compact_slate != self.compact_slate {
 			return Err(Error::SlateValidation(
 				"compact_slate flag mismatch".to_string(),
@@ -1236,13 +1252,49 @@ impl Context {
 		Ok(())
 	}
 
-	/// Validate an invoice response slate against this (issuer's) context.
-	/// Unlike [`Context::validate_slate`], inputs, outputs, fee and kernels are
-	/// not compared: for an invoice the payer legitimately adds them. What must
-	/// not change is the exchange metadata fixed at issuance — the kernel
-	/// policy the issuer is about to sign under.
-	/// slate - response slate to process
+	/// Check the local issuer's role without trusting fields from the payer.
+	/// The finalizer separately checks the actual outputs after rebuilding the slate.
+	pub(crate) fn validate_invoice_issuer(&self, slate_id: Uuid) -> Result<(), Error> {
+		// 1. Require the UUID recorded at issuance. Only contexts written
+		// before version 2 can proceed without it, subject to all checks below.
+		let binding_matches = match self.issued_invoice_id {
+			Some(id) => id == slate_id,
+			None => self.context_version < INVOICE_BINDING_CONTEXT_VERSION,
+		};
+
+		// 2. The payer supplies the fee and inputs. A late-lock send may have
+		// no inputs yet, and a proof request must stay on the owner path.
+		let has_sender_data = self.fee != 0
+			|| !self.input_ids.is_empty()
+			|| !self.input_commits.is_empty()
+			|| self.late_lock_args.is_some()
+			|| self.payment_proof_derivation_index.is_some()
+			|| self.payment_proof_recipient_address.is_some();
+
+		// 3. The issuer must own outputs for the full positive amount. Sum
+		// split outputs with checked arithmetic so an overflow fails validation.
+		let output_total = self
+			.output_ids
+			.iter()
+			.try_fold(0u64, |sum, (_, _, value)| sum.checked_add(*value));
+		if !binding_matches
+			|| self.participant_id != 0
+			|| has_sender_data
+			|| self.amount == 0
+			|| output_total != Some(self.amount)
+		{
+			return Err(Error::SlateValidation(
+				"Transaction context does not belong to this invoice issuer".to_owned(),
+			));
+		}
+		Ok(())
+	}
+
+	/// Validate the issuer's role first, then compare the terms fixed at issuance.
+	/// The payer supplies the inputs, fee and change. Compact transport may
+	/// omit the issuer's outputs until the finalizer restores them.
 	pub fn validate_invoice_slate(&self, slate: &Slate) -> Result<(), Error> {
+		self.validate_invoice_issuer(slate.id)?;
 		if slate.compact_slate != self.compact_slate {
 			return Err(Error::SlateValidation(
 				"compact_slate flag mismatch".to_string(),
@@ -1599,6 +1651,53 @@ impl From<&TxLogEntry> for StoredTxLocator {
 }
 
 impl TxLogEntry {
+	/// Require positive evidence that the transaction includes all credited
+	/// outputs. An empty list cannot establish that the receive belongs to it.
+	pub(crate) fn outputs_in_transaction(&self, tx: &Transaction) -> bool {
+		!self.output_commits.is_empty()
+			&& self
+				.output_commits
+				.iter()
+				.all(|commit| tx.outputs().iter().any(|out| out.commitment() == *commit))
+	}
+
+	/// Apply the same wallet-wide UUID checks before receiving and at commit.
+	pub(crate) fn validate_receive_collision(
+		&self,
+		slate_id: Uuid,
+		amount: u64,
+	) -> Result<(), Error> {
+		// A second receive is a duplicate. A cancelled send cannot authorize
+		// a self-transfer. Only an active send needs the amount check below.
+		match self.tx_type {
+			TxLogEntryType::TxReceived => {
+				return Err(Error::TransactionAlreadyReceived(slate_id.to_string()))
+			}
+			TxLogEntryType::TxSentCancelled => {
+				return Err(Error::TransactionWasCancelled(slate_id.to_string()))
+			}
+			TxLogEntryType::TxSent => {}
+			_ => return Ok(()),
+		}
+		// Before locking, amount_debited holds the payment amount directly.
+		// After locking, subtract change and the fee from the input total.
+		let sent = if self.num_inputs == 0 {
+			Some(self.amount_debited)
+		} else {
+			self.amount_debited
+				.checked_sub(self.amount_credited)
+				.and_then(|net| net.checked_sub(self.fee?))
+		};
+		// A completed send cannot be received again. A missing fee or
+		// subtraction underflow also leaves us without a verifiable amount.
+		if self.confirmed || sent != Some(amount) {
+			return Err(Error::SlateValidation(
+				"Receive does not match a pending self-send amount".to_owned(),
+			));
+		}
+		Ok(())
+	}
+
 	fn serialized_for_storage(&self) -> Result<Vec<u8>, ser::Error> {
 		let data = serde_json::to_vec(self).map_err(|e| {
 			ser::Error::CorruptedData(format!("TxLogEntry to json conversion failed, {}", e))
@@ -2372,11 +2471,9 @@ where
 	})?;
 
 	for existing in existing_txs.filter(|tx| tx.tx_slate_id == Some(slate_id)) {
-		// A slate UUID identifies one receive across the entire wallet. Accounts
-		// are storage subdivisions, not independent UUID namespaces.
-		if existing.tx_type == TxLogEntryType::TxReceived {
-			return Err(Error::TransactionAlreadyReceived(slate_id.to_string()));
-		}
+		// A send may have been saved since receive_tx ran, including in this
+		// same batch. Recheck the credit across accounts before saving outputs.
+		existing.validate_receive_collision(slate_id, pending.amount_credited)?;
 
 		// A self-send legitimately has a TxSent in one account and a TxReceived
 		// in another with the same UUID and offset. Preserve the established
@@ -2941,11 +3038,25 @@ mod tests {
 		let mut pending = TxLogEntry::new(pending_parent, TxLogEntryType::TxReceived, 0);
 		pending.tx_slate_id = Some(slate_id);
 		pending.kernel_offset = Some(offset);
+		pending.amount_credited = 10;
 		let mut existing = TxLogEntry::new(existing_parent, TxLogEntryType::TxSent, 1);
 		existing.tx_slate_id = Some(slate_id);
 		existing.kernel_offset = Some(offset);
+		existing.amount_debited = 10;
+		existing.fee = Some(1);
 
-		assert!(validate_deferred_receive(&pending, vec![existing].into_iter()).is_ok());
+		// Both the provisional send and the locked inputs less fee and change
+		// must cover the same receive.
+		assert!(validate_deferred_receive(&pending, std::iter::once(existing.clone())).is_ok());
+		existing.num_inputs = 1;
+		existing.amount_debited = 15;
+		existing.amount_credited = 4;
+		assert!(validate_deferred_receive(&pending, std::iter::once(existing.clone())).is_ok());
+		pending.amount_credited = 11;
+		assert!(matches!(
+			validate_deferred_receive(&pending, std::iter::once(existing)),
+			Err(Error::SlateValidation(_))
+		));
 	}
 
 	#[test]

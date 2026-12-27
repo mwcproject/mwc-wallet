@@ -661,6 +661,33 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 					if message.contains("does not match transaction session")
 			));
 
+			// A mismatched receive must fail before signing and leave a valid
+			// invoice retryable with its original log entry.
+			let original = staged_invoice_session.get_tx_log_entry().clone().unwrap();
+			let mut wrong_amount = original.clone();
+			wrong_amount.amount_credited += 1;
+			let mut missing_output = original.clone();
+			missing_output.output_commits.clear();
+			// A repeated commitment passes a simple membership test. The
+			// issuer's private output list must also agree in number and value.
+			let mut repeated_output = original.clone();
+			repeated_output
+				.output_commits
+				.push(original.output_commits[0]);
+			for entry in [wrong_amount, missing_output, repeated_output] {
+				staged_invoice_session.set_tx_log_entry(entry);
+				assert!(matches!(
+					api.finalize_invoice_tx(Some(&mut staged_invoice_session), &slate, None),
+					Err(mwc_wallet_libwallet::Error::SlateValidation(_))
+				));
+				let (context, _) = staged_invoice_session
+					.get_context_participant()
+					.as_ref()
+					.unwrap();
+				assert!(context.aggsig_challenge.is_none());
+			}
+			// Restore the original credit and finalize with the same context.
+			staged_invoice_session.set_tx_log_entry(original);
 			let result =
 				api.finalize_invoice_tx(Some(&mut staged_invoice_session), &slate, None)?;
 			slate = result.slate;

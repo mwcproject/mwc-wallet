@@ -306,6 +306,32 @@ fn payment_proofs_test_impl(
 			compact_slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			sender_api.tx_lock_outputs(m, None, &compact_slate, None, 0)?;
 
+			// A send stays on the owner proof path even when its response is
+			// submitted to the invoice finalizer. Reject before binding the nonce.
+			mwc_wallet_controller::controller::foreign_single_use(
+				wallet1.clone(),
+				mask1_i.clone(),
+				|api| {
+					assert!(matches!(
+						api.finalize_invoice_tx(None, &compact_slate, None),
+						Err(mwc_wallet_libwallet::Error::SlateValidation(message))
+							if message.contains("invoice issuer")
+					));
+					Ok(())
+				},
+			)?;
+			// The failed request must preserve the signing nonce and the
+			// expected recipient for the owner's subsequent proof verification.
+			{
+				mwc_wallet_libwallet::wallet_lock!(sender_api.wallet_inst, w);
+				let context = w.get_private_context(&secp, m, compact_slate.id.as_bytes(), 0)?;
+				assert!(context.aggsig_challenge.is_none());
+				assert_eq!(
+					context.payment_proof_recipient_address.as_ref(),
+					Some(&address.public_key)
+				);
+			}
+
 			let cached_legacy_proof = TxProof {
 				address: address.clone(),
 				message: "cached legacy MQS transport proof".to_owned(),

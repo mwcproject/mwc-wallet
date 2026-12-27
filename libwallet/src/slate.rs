@@ -2626,6 +2626,7 @@ mod tests {
 			amount: 100_000_000,
 			fee: 1_000_000,
 			participant_id: 0,
+			issued_invoice_id: None,
 			payment_proof_derivation_index: None,
 			payment_proof_recipient_address: None,
 			output_commits: vec![],
@@ -3020,6 +3021,51 @@ mod tests {
 		signed_issuer.id = 0;
 		returned.participant_data[0] = signed_issuer;
 		(sent, returned)
+	}
+
+	#[test]
+	fn invoice_context_requires_local_issuance_for_the_same_slate() {
+		// Matching amounts and outputs alone cannot authorize a new context.
+		let secp = test_secp();
+		let mut context = test_context(&secp, true);
+		context.fee = 0;
+		context.add_output(&Identifier::zero(), &None, context.amount);
+		let slate = initial_invoice_slate_from_context(&secp, &context);
+		assert!(context.validate_invoice_slate(&slate).is_err());
+
+		// Persisted authorization works for one invoice and never for a send.
+		context.issued_invoice_id = Some(slate.id);
+		let restored: Context =
+			serde_json::from_value(serde_json::to_value(&context).unwrap()).unwrap();
+		assert!(restored.validate_invoice_slate(&slate).is_ok());
+		assert!(restored.validate_slate(&slate).is_err());
+		let mut other = slate.clone();
+		other.id = Uuid::new_v4();
+		assert!(restored.validate_invoice_slate(&other).is_err());
+	}
+
+	#[test]
+	fn legacy_invoice_context_requires_only_issuer_outputs() {
+		// Version 1 had no invoice UUID. A genuine issuer contributed outputs
+		// for the full amount and left the fee and inputs to the payer.
+		let secp = test_secp();
+		let mut context = test_context(&secp, false);
+		context.fee = 0;
+		context.context_version = 1;
+		context.add_output(&Identifier::zero(), &None, context.amount);
+		let slate = initial_invoice_slate_from_context(&secp, &context);
+		assert!(context.validate_invoice_slate(&slate).is_ok());
+
+		// Reject each indication of sender state independently, including
+		// the derivation index used by older payment proof requests.
+		let mut send = context.clone();
+		send.add_input(&Identifier::zero(), &None, context.amount);
+		assert!(send.validate_invoice_slate(&slate).is_err());
+		let mut proof = context.clone();
+		proof.payment_proof_derivation_index = Some(0);
+		assert!(proof.validate_invoice_slate(&slate).is_err());
+		context.output_ids.clear();
+		assert!(context.validate_invoice_slate(&slate).is_err());
 	}
 
 	#[test]
@@ -3584,10 +3630,8 @@ mod tests {
 		assert_eq!(restored.context_version, 0);
 		restored.bind_aggsig_challenge(challenge).unwrap();
 		assert_eq!(restored.aggsig_challenge, Some(challenge));
-		assert_eq!(
-			restored.context_version,
-			crate::types::CURRENT_CONTEXT_VERSION
-		);
+		// A prior nonce binding does not establish version-two invoice issuance.
+		assert_eq!(restored.context_version, 1);
 	}
 
 	#[test]

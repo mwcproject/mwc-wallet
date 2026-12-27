@@ -221,16 +221,15 @@ where
 	slate.validate_transaction_read(w.get_context_id())?;
 
 	let display_from = address.clone().unwrap_or("http listener".to_string());
-	let slate_message: &Option<String> = &slate
-		.participant_data
-		.first()
-		.ok_or_else(|| {
-			Error::SlateValidation(format!(
-				"foreign::receive_tx, slate has no participant data, participant_count={}",
-				slate.participant_data.len()
-			))
-		})?
-		.message;
+	// Keep the original participant for the self-send check. The receiver
+	// builds its response in a separate copy of the slate.
+	let sender = slate.participant_data.first().ok_or_else(|| {
+		Error::SlateValidation(format!(
+			"foreign::receive_tx, slate has no participant data, participant_count={}",
+			slate.participant_data.len()
+		))
+	})?;
+	let slate_message = &sender.message;
 	let address_for_logging = address.clone().unwrap_or("http".to_string());
 
 	// The shared transaction helpers still support the established invoice
@@ -313,13 +312,13 @@ where
 		}
 	}
 
-	// Reject a repeated receive across the whole wallet. A slate UUID is not
-	// namespaced by account.
+	// 1. Check this UUID across active and archived records in every account.
+	// A matching send may be a self-transfer, but its amount must agree.
+	let mut self_send = false;
 	let existing_txs = w.tx_log_iter()?.chain(w.tx_log_archive_iter()?);
 	for t in existing_txs.filter(|tx| tx.tx_slate_id == Some(ret_slate.id)) {
-		if t.tx_type == TxLogEntryType::TxReceived {
-			return Err(Error::TransactionAlreadyReceived(ret_slate.id.to_string()));
-		}
+		t.validate_receive_collision(slate.id, slate.amount)?;
+		self_send |= t.tx_type == TxLogEntryType::TxSent;
 
 		// Keep offset reuse account-local: a cross-account self-send has a
 		// legitimate TxSent record with the same slate UUID and offset.
@@ -347,6 +346,37 @@ where
 		}
 	}
 
+	if self_send {
+		// 2. Load the pending sender's private context. Missing or unreadable
+		// context means we cannot verify this as a self-transfer.
+		let context = w
+			.get_private_context(secp, keychain_mask, slate.id.as_bytes(), 0)
+			.map_err(|error| map_context_load_error(&slate.id, error))?;
+		// 3. Check the original terms and derive the sender's public keys
+		// locally. Matching the UUID and amount alone would accept another sender.
+		context.validate_slate(slate)?;
+		let (blind, nonce) = context.get_public_keys(secp)?;
+		// 4. An initial send must carry the exact amount and fee, even though
+		// a compact response may omit them. Compare the proof recipient on
+		// the untouched request because file proofs can change it in ret_slate.
+		if context.participant_id != 0
+			|| slate.amount != context.amount
+			|| slate.fee != context.fee
+			|| sender.public_blind_excess != blind
+			|| sender.public_nonce != nonce
+			|| sender.message != context.message
+			|| slate
+				.payment_proof
+				.as_ref()
+				.map(|p| &p.receiver_address.public_key)
+				!= context.payment_proof_recipient_address.as_ref()
+		{
+			return Err(Error::SlateValidation(
+				"Self-send does not match the original sender context".to_owned(),
+			));
+		}
+	}
+
 	let message = match message {
 		Some(mut m) => {
 			crate::types::truncate_to_char_boundary(&mut m, USER_MESSAGE_MAX_LEN);
@@ -367,7 +397,8 @@ where
 	// therefore reports 0 until its next successful scan.
 	let height = w.last_confirmed_height()?;
 
-	// Note: output_amounts is needed for secure claims, mwc713.
+	// 5. Only now may this receive allocate output keys and stage a credit.
+	// The write batch repeats the wallet-wide log checks at commit time.
 	let mut context = tx::add_output_to_slate(
 		&mut *w,
 		secp,
@@ -468,7 +499,7 @@ where
 	Ok((ret_slate, context, receive_data))
 }
 
-fn map_invoice_context_load_error(slate_id: &Uuid, error: Error) -> Error {
+fn map_context_load_error(slate_id: &Uuid, error: Error) -> Error {
 	match error {
 		Error::PrivateContextNotFound(_) => {
 			Error::TransactionWasFinalizedOrCancelled(slate_id.to_string())
@@ -528,7 +559,9 @@ where
 	K: Keychain + 'a,
 {
 	let mut sl = slate.clone();
-	// Participant id 0 for mwc713 compatibility
+	// 1. Look up participant 0 for mwc713 compatibility. Both a sender and
+	// an invoice issuer can occupy this slot. A session also needs an
+	// explicit UUID check because it bypasses the database key.
 	let mut context = match tx_session {
 		Some(tx) => {
 			let (context, participant_id) = tx
@@ -562,23 +595,15 @@ where
 		}
 		None => w
 			.get_private_context(secp, keychain_mask, sl.id.as_bytes(), 0)
-			.map_err(|error| map_invoice_context_load_error(&sl.id, error))?,
+			.map_err(|error| map_context_load_error(&sl.id, error))?,
 	};
 
-	// The response slate is counterparty-controlled. Before any signature
-	// work, bind the immutable invoice metadata fixed at issuance (the kernel
-	// policy we are about to sign under) and enforce the two-party
-	// participant invariants against the persisted issuer context.
-	// Participant ids and num_participants are not covered by partial
-	// signatures, so without these checks a relabeled payer record would be
-	// signed and stored as a transcript outside the implemented two-party
-	// protocol. Inputs, outputs, fee and kernels are intentionally not
-	// compared: unlike the send flow (Context::validate_slate), for an
-	// invoice the payer legitimately adds them.
+	// 2. Verify local issuance and the original invoice terms first. This
+	// rejects sends before signing, preserving the owner's proof requirements.
 	context.validate_invoice_slate(&sl)?;
+	// 3. Check both participants and their messages before querying the node.
+	// Partial signatures alone do not authenticate participant IDs or counts.
 	sl.validate_invoice_response_context(secp, &context)?;
-	// Do not perform the node request until this response has been bound to a
-	// locally stored invoice context and its participant data has been verified.
 	check_ttl(w, &sl, refresh_from_node)?;
 
 	let mut slate_message = String::new();
@@ -631,11 +656,12 @@ where
 		slate
 	);
 
+	// 4. A compact response can omit the issuer's output and participant.
+	// Restore them from local state before comparing the final outputs.
 	if slate.compact_slate {
-		// Add our contribution to the offset
 		sl.adjust_offset(secp, &w.keychain(secp, keychain_mask)?, &context)?;
 
-		// Slate can  be 'compact'  - it is mean some of the data can be gone
+		// Use the original issuer keys even if this wallet also paid the invoice.
 		let mut temp_ctx = context.clone();
 		temp_ctx.sec_key = context.initial_sec_key.clone();
 		temp_ctx.sec_nonce = context.initial_sec_nonce.clone();
@@ -653,12 +679,32 @@ where
 		)?;
 	}
 
-	// InvoiceResponse omits the issuer output and participant record. Budget
-	// the restored FullSlate before signing or consuming the invoice context,
-	// so an oversized response leaves both durable and staged invoices retryable.
+	// 5. Check the restored response size before consuming the signing nonce.
+	// An oversized response must leave a valid invoice retryable.
 	validate_slatepack_size(&sl, output_version.as_ref(), 0, 0)?;
 
-	// The compact body and local participant have now been restored.
+	// 6. Require one TxReceived entry for the restored amount and verify
+	// that every output it credits appears in the transaction.
+	let entry = tx::finalization_entry(w, keychain_mask, tx_session.as_deref(), &sl, true)?;
+	// 7. Independently derive our commitments from the private output IDs and
+	// amounts. This prevents a payer's change from being counted as our credit.
+	let mut expected = context
+		.output_ids
+		.iter()
+		.map(|(id, _, value)| w.calc_commit(secp, keychain_mask, *value, id))
+		.collect::<Result<Vec<_>, _>>()?;
+	let mut credited = entry.output_commits.clone();
+	// Sorting permits reordering while still detecting missing, extra or
+	// repeated commitments. The credit must also belong to the issuing account.
+	expected.sort_unstable();
+	credited.sort_unstable();
+	if entry.parent_key_id != context.parent_key_id || credited != expected {
+		return Err(Error::SlateValidation(
+			"Invoice receive entry does not match the issuer context".to_owned(),
+		));
+	}
+
+	// 8. For online finalization, check the complete transaction with the node.
 	if refresh_from_node {
 		crate::transaction_preflight::check_slate(
 			w.get_context_id(),
@@ -669,7 +715,7 @@ where
 		)?;
 	}
 
-	// Participant id 0 for mwc713 compatibility.
+	// 9. Only after the checks above may complete_tx bind the nonce and sign.
 	tx::complete_tx(
 		&mut *w,
 		secp,
@@ -679,14 +725,9 @@ where
 		0,
 		&mut context,
 	)?;
-	tx::update_stored_tx(
-		&mut *w,
-		secp,
-		keychain_mask,
-		tx_session,
-		&mut sl,
-		true,
-	)?;
+	// 10. Save the kernel to the exact entry verified before signing, then
+	// discard the issuer context after the transaction and messages are saved.
+	tx::store_finalized_tx(&mut *w, secp, keychain_mask, tx_session, &sl, entry)?;
 	tx::update_message(&mut *w, secp, keychain_mask, tx_session, &sl)?;
 	match tx_session {
 		Some(tx) => tx.clear_context_participant(),
@@ -909,8 +950,8 @@ where
 #[cfg(test)]
 mod tests {
 	use super::{
-		ReceiveData, bind_payment_proof_receiver_to_signing_key, clean_receive_callback,
-		dispatch_receive_callback, map_invoice_context_load_error, set_receive_callback,
+		bind_payment_proof_receiver_to_signing_key, clean_receive_callback,
+		dispatch_receive_callback, map_context_load_error, set_receive_callback, ReceiveData,
 	};
 	use crate::proof::proofaddress::ProvableAddress;
 	use crate::slate::PaymentInfo;
@@ -950,14 +991,14 @@ mod tests {
 	fn invoice_context_load_only_translates_not_found() {
 		let slate_id = Uuid::new_v4();
 		assert!(matches!(
-			map_invoice_context_load_error(
+			map_context_load_error(
 				&slate_id,
 				Error::PrivateContextNotFound("missing".to_owned()),
 			),
 			Error::TransactionWasFinalizedOrCancelled(id) if id == slate_id.to_string()
 		));
 		assert!(matches!(
-			map_invoice_context_load_error(
+			map_context_load_error(
 				&slate_id,
 				Error::Backend("database failure".to_owned()),
 			),
