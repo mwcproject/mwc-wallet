@@ -4460,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "built",
  "mwc_wallet",
@@ -4476,7 +4476,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_api"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "mwc_wallet_config",
  "mwc_wallet_impls",
@@ -4486,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_config"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "mwc_wallet_util",
  "thiserror 2.0.24",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_controller"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "mwc_wallet_api",
  "mwc_wallet_config",
@@ -4506,7 +4506,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_impls"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "mwc_wallet_config",
  "mwc_wallet_libwallet",
@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_lib"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "mwc_wallet_api",
  "mwc_wallet_config",
@@ -4531,7 +4531,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_libwallet"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "jsonrpc-core",
  "mwc_wallet_config",
@@ -4542,7 +4542,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_util"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "lmdb-zero",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "mwc_wallet_workflow"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "mwc_wallet_controller",
  "mwc_wallet_impls",

@@ -1,6 +1,6 @@
 [package]
 name = "mwc_wallet_lib"
-version = "7.0.0"
+version = "7.1.0"
 authors = ["Mwc Developers <info@mwc.mw>"]
 description = "Simple, private and scalable cryptocurrency implementation based on the MimbleWimble chain format."
 license = "Apache-2.0"
@@ -21,13 +21,13 @@ path = "src/generate_headers.rs"
 # Note, safer-ffi can't be reexported because of macro aspects
 safer-ffi.workspace = true
 
-mwc_wallet_api = { path = "../api", version = "7.0.0" }
-mwc_wallet_impls = { path = "../impls", version = "7.0.0" }
-mwc_wallet_libwallet = { path = "../libwallet", version = "7.0.0" }
-mwc_wallet_controller = { path = "../controller", version = "7.0.0" }
-mwc_wallet_config = { path = "../config", version = "7.0.0" }
-mwc_wallet_util = { path = "../util", version = "7.0.0" }
-mwc_wallet_workflow = { path = "../wallet_workflow", version = "7.0.0" }
+mwc_wallet_api = { path = "../api", version = "7.1.0" }
+mwc_wallet_impls = { path = "../impls", version = "7.1.0" }
+mwc_wallet_libwallet = { path = "../libwallet", version = "7.1.0" }
+mwc_wallet_controller = { path = "../controller", version = "7.1.0" }
+mwc_wallet_config = { path = "../config", version = "7.1.0" }
+mwc_wallet_util = { path = "../util", version = "7.1.0" }
+mwc_wallet_workflow = { path = "../wallet_workflow", version = "7.1.0" }
 
 [dev-dependencies]
 mwc_wallet_lib = { path = ".", features = ["test-support"] }

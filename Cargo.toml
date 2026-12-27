@@ -1,6 +1,6 @@
 [package]
 name = "mwc_wallet"
-version = "7.0.0"
+version = "7.1.0"
 authors = ["Mwc Developers <info@mwc.mw>"]
 description = "Simple, private and scalable cryptocurrency implementation based on the MimbleWimble chain format."
 license = "Apache-2.0"
@@ -21,10 +21,10 @@ exclude = ["integration"]
 
 [patch.crates-io]
 # Match the local node dependencies in util/Cargo.toml.
-#tor-ptmgr = { path = "../mwc-node/vendor/tor-ptmgr", version = "0.48.0" }
-# For Git node dependencies, after the 0.46 patch is published in mwc-node:
-tor-ptmgr = { git = "https://github.com/mwcproject/mwc-node.git", branch = "master", version = "0.48.0" }
-# tor-ptmgr = { git = "https://github.com/mwcproject/mwc-node.git", tag = "7.2.0", version = "0.48.0" }
+tor-ptmgr = { path = "../mwc-node/vendor/tor-ptmgr" }
+# For Git dependencies, use the same node branch or tag as in util/Cargo.toml.
+#tor-ptmgr = { git = "https://github.com/mwcproject/mwc-node.git", branch = "master" }
+# tor-ptmgr = { git = "https://github.com/mwcproject/mwc-node.git", tag = "7.3.0", version = "0.49.0" }
 
 [workspace.dependencies]
 thiserror = "2"
@@ -42,14 +42,17 @@ opt-level = 2
 opt-level = 2
 
 [dependencies]
-mwc_wallet_api = { path = "./api", version = "7.0.0" }
-mwc_wallet_impls = { path = "./impls", version = "7.0.0" }
-mwc_wallet_libwallet = { path = "./libwallet", version = "7.0.0" }
-mwc_wallet_controller = { path = "./controller", version = "7.0.0" }
-mwc_wallet_config = { path = "./config", version = "7.0.0" }
-mwc_wallet_util = { path = "./util", version = "7.0.0" }
-mwc_wallet_workflow = { path = "./wallet_workflow", version = "7.0.0" }
+mwc_wallet_api = { path = "./api", version = "7.1.0" }
+mwc_wallet_impls = { path = "./impls", version = "7.1.0" }
+mwc_wallet_libwallet = { path = "./libwallet", version = "7.1.0" }
+mwc_wallet_controller = { path = "./controller", version = "7.1.0" }
+mwc_wallet_config = { path = "./config", version = "7.1.0" }
+mwc_wallet_util = { path = "./util", version = "7.1.0" }
+mwc_wallet_workflow = { path = "./wallet_workflow", version = "7.1.0" }
 thiserror.workspace = true
+
+[dev-dependencies]
+mwc_wallet = { path = ".", features = ["test-support", "swaps"] }
 
 [build-dependencies]
 built = { version = "0.8", features = ["git2"]}
