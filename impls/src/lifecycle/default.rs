@@ -598,7 +598,7 @@ where
 		// The new seed file is checked and then renamed over the old one, so
 		// the active seed file is never missing and a failure leaves the old
 		// file in place.
-		WalletSeed::rewrite_file(data_dir_name, &orig_wallet_seed, new).map_err(|e| {
+		WalletSeed::rewrite_seed_file(data_dir_name, &orig_wallet_seed, new).map_err(|e| {
 			Error::Lifecycle(format!(
 				"Unable to write the replacement seed file {} during password change, {}",
 				data_dir_name, e

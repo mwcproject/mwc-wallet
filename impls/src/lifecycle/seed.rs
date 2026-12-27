@@ -463,7 +463,7 @@ impl WalletSeed {
 	/// Re-encrypts the seed file of `data_file_dir` with `password`. The new
 	/// file is checked before it atomically replaces the old one, so a failure
 	/// leaves the old file in place.
-	pub fn rewrite_file(
+	pub fn rewrite_seed_file(
 		data_file_dir: &str,
 		seed: &WalletSeed,
 		password: mwc_util::ZeroingString,
@@ -1047,7 +1047,7 @@ mod tests {
 		let (temp_dir, seed) = new_seed_dir("old");
 		let wallet_dir = temp_dir.path().join("wallet");
 		let data_file_dir = wallet_dir.to_str().unwrap();
-		WalletSeed::rewrite_file(data_file_dir, &seed, ZeroingString::from("new")).unwrap();
+		WalletSeed::rewrite_seed_file(data_file_dir, &seed, ZeroingString::from("new")).unwrap();
 		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("old")).is_err());
 		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("new")).unwrap() == seed);
 		// Only the seed file is left: no temporary file and no backup.
@@ -1078,7 +1078,7 @@ mod tests {
 
 		// A directory the replacement cannot be created in makes the write fail.
 		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o500)).unwrap();
-		let result = WalletSeed::rewrite_file(data_file_dir, &seed, ZeroingString::from("new"));
+		let result = WalletSeed::rewrite_seed_file(data_file_dir, &seed, ZeroingString::from("new"));
 		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
 		assert!(result.is_err());
