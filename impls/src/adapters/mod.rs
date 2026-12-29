@@ -147,18 +147,13 @@ impl SlateGetData {
 	> {
 		let res = match self {
 			SlateGetData::PlainSlate(slate) => (slate, None, None, SlatePurpose::FullSlate, false),
-			SlateGetData::Slatepack(slatepacker) => {
-				let sender = slatepacker.get_sender();
-				let recipient = slatepacker.get_recipient();
-				let content = slatepacker.get_content();
-				(
-					slatepacker.to_result_slate(),
-					sender,
-					recipient,
-					content,
-					true,
-				)
-			}
+			SlateGetData::Slatepack(slatepacker) => (
+				slatepacker.slate,
+				slatepacker.sender,
+				slatepacker.recipient,
+				slatepacker.content,
+				true,
+			),
 		};
 		Ok(res)
 	}

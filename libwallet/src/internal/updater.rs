@@ -31,21 +31,20 @@ use crate::{
 };
 use mwc_wallet_util::mwc_core::consensus::reward;
 use mwc_wallet_util::mwc_core::core::hash::Hash;
-use mwc_wallet_util::mwc_core::core::{Output, TxKernel};
-use mwc_wallet_util::mwc_core::global;
+use mwc_wallet_util::mwc_core::core::{Output, TxKernel, ValidatedCommitment};
+use mwc_wallet_util::mwc_core::{global, ser};
 use mwc_wallet_util::mwc_core::libtx::proof::ProofBuilder;
 use mwc_wallet_util::mwc_core::libtx::reward;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen;
 use mwc_wallet_util::mwc_crates::secp::s2c::Opening;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
-use mwc_wallet_util::mwc_keychain::{Identifier, Keychain, SwitchCommitmentType};
-use mwc_wallet_util::mwc_util;
+use mwc_wallet_util::mwc_keychain::{Identifier, Keychain};
 
 use mwc_wallet_util::mwc_core::consensus::DAY_HEIGHT;
 use mwc_wallet_util::mwc_crates::chrono::{DateTime, Duration, Utc};
 use mwc_wallet_util::mwc_crates::log::{debug, warn};
 use mwc_wallet_util::mwc_crates::num_bigint::BigInt;
+#[cfg(test)]
 use mwc_wallet_util::mwc_util::ToHex;
 
 fn should_include_archived_output(
@@ -90,7 +89,7 @@ where
 	let mut outputs = wallet
 		.iter()?
 		.filter(|out| show_spent || out.status != OutputStatus::Spent)
-		.collect::<Vec<_>>();
+		.collect::<Vec<OutputData>>();
 
 	// Transaction history can refer to outputs already moved into the local
 	// archive. The owner API permits retrieval with `refresh_from_node = false`,
@@ -110,49 +109,12 @@ where
 
 	let keychain = wallet.keychain(secp, keychain_mask)?;
 
-	// only include outputs with a given tx_id if provided
-	if let Some(tx) = tx {
-		let mut tx_commits: HashSet<String> = HashSet::new();
-
-		tx_commits.extend(tx.input_commits.iter().map(|c| mwc_util::to_hex(&c.0)));
-		tx_commits.extend(tx.output_commits.iter().map(|c| mwc_util::to_hex(&c.0)));
-
-		outputs = {
-			let mut filtered = Vec::with_capacity(outputs.len());
-			for out in outputs {
-				// The tx_log_entry association is authoritative for outputs this
-				// wallet created or locked for the transaction.
-				if out.tx_log_entry == Some(tx.id) {
-					filtered.push(out);
-					continue;
-				}
-				if tx_commits.is_empty() {
-					continue;
-				}
-				let commit_hex = match &out.commit {
-					Some(c) => c.clone(),
-					// Outputs persisted without a cached commit (legacy or
-					// restored wallets) are matched by their derived commitment.
-					None => mwc_util::to_hex(
-						&keychain
-							.commit(secp, out.value, &out.key_id, SwitchCommitmentType::Regular)?
-							.0,
-					),
-				};
-				if tx_commits.contains(&commit_hex) {
-					filtered.push(out);
-				}
-			}
-			filtered
-		};
-	}
-
-	outputs = outputs
+	let tx_commits: HashSet<ValidatedCommitment> = tx
 		.iter()
-		.filter(|o| o.root_key_id == *parent_key_id)
-		.cloned()
+		.flat_map(|tx| tx.input_commits.iter().chain(&tx.output_commits))
+		.copied()
 		.collect();
-
+	outputs.retain(|out| out.root_key_id == *parent_key_id);
 	outputs.sort_by_key(|out| out.n_child);
 
 	// Key: tx_log id;  Value: true if active, false if cancelled
@@ -195,13 +157,18 @@ where
 			continue;
 		}
 
-		let commit = match out.commit.clone() {
-			Some(c) => pedersen::Commitment::from_vec(mwc_util::from_hex(&c).map_err(|e| {
-				Error::GenericError(format!("Unable to parse HEX commit {}, {}", c, e))
-			})?)?,
-			None => keychain // TODO: proper support for different switch commitment schemes
-				.commit(secp, out.value, &out.key_id, SwitchCommitmentType::Regular)?,
-		};
+		// A direct log association is authoritative. Older records may only
+		// match by the commitment derived from the output key.
+		let needs_match = tx
+			.as_ref()
+			.is_some_and(|tx| out.tx_log_entry != Some(tx.id));
+		if needs_match && tx_commits.is_empty() {
+			continue;
+		}
+		let commit = out.commitment(secp, &keychain)?;
+		if needs_match && !tx_commits.contains(&commit) {
+			continue;
+		}
 		res.push(OutputCommitMapping {
 			output: out,
 			commit,
@@ -773,14 +740,23 @@ where
 	Ok(())
 }
 
+// Some clients use an empty string when no output has been selected.
+fn parse_manual_locks(entries: &[String]) -> Result<HashSet<ValidatedCommitment>, ser::Error> {
+	entries
+		.iter()
+		.filter(|hex| !hex.is_empty())
+		.map(|hex| hex.parse())
+		.collect()
+}
+
 /// Check a caller-supplied manual lock, deriving legacy uncached commitments when needed.
 fn is_output_manually_locked<F>(
 	out: &OutputData,
-	manually_locked_outputs: &HashSet<String>,
+	manually_locked_outputs: &HashSet<ValidatedCommitment>,
 	derive_commit: F,
 ) -> Result<bool, Error>
 where
-	F: FnOnce(&OutputData) -> Result<String, Error>,
+	F: FnOnce(&OutputData) -> Result<ValidatedCommitment, Error>,
 {
 	if manually_locked_outputs.is_empty() {
 		return Ok(false);
@@ -831,8 +807,8 @@ impl AccountTotals {
 		height: u64,
 		confirmations: u64,
 		cancelled: &HashSet<(Identifier, u32)>,
-		manually_locked: &HashSet<String>,
-		derive_commit: impl FnOnce(&OutputData) -> Result<String, Error>,
+		manually_locked: &HashSet<ValidatedCommitment>,
+		derive_commit: impl FnOnce(&OutputData) -> Result<ValidatedCommitment, Error>,
 	) -> Result<(), Error> {
 		let (amount, category) = match out.status {
 			OutputStatus::Unspent if out.is_coinbase && out.lock_height > height => {
@@ -900,7 +876,7 @@ where
 		.filter(|tx| tx.is_cancelled() && include(&tx.parent_key_id))
 		.map(|tx| (tx.parent_key_id, tx.id))
 		.collect();
-	let manually_locked = manually_locked_outputs.into_iter().collect();
+	let manually_locked = parse_manual_locks(&manually_locked_outputs)?;
 	let mut totals = HashMap::new();
 	for out in wallet.iter()? {
 		if include(&out.root_key_id) {
@@ -913,11 +889,7 @@ where
 					minimum_confirmations,
 					&cancelled,
 					&manually_locked,
-					|out| {
-						Ok(wallet
-							.calc_commit(secp, keychain_mask, out.value, &out.key_id)?
-							.to_hex())
-					},
+					|out| wallet.calc_commit(secp, keychain_mask, out.value, &out.key_id),
 				)?;
 		}
 	}
@@ -971,7 +943,7 @@ where
 		return Ok(Vec::new());
 	}
 	accounts.sort_by(|a, b| a.path.cmp(&b.path));
-	let paths: HashSet<_> = accounts.iter().map(|account| &account.path).collect();
+	let paths: HashSet<&Identifier> = accounts.iter().map(|account| &account.path).collect();
 	let (height, totals) = read_balance_totals(
 		wallet,
 		secp,
@@ -1010,14 +982,7 @@ where
 	// Reject invalid digests before allocating a key or saving an output.
 	let binding_digest = Hash::from_hex(&request.binding_digest)
 		.map_err(|e| Error::GenericError(format!("Invalid Coinbase binding digest: {}", e)))?;
-	let (output, kernel, fees, coinbase_opening) =
-		receive_coinbase_with_binding(wallet, secp, keychain_mask, request, binding_digest)?;
-	Ok(CbData {
-		output,
-		kernel,
-		key_id: fees.key_id,
-		coinbase_opening,
-	})
+	receive_coinbase_with_binding(wallet, secp, keychain_mask, request, binding_digest)
 }
 
 /// Validate that a caller-supplied key identifies a coinbase output that may
@@ -1192,7 +1157,7 @@ where
 		key_id: key_id.clone(),
 		n_child: keys::output_child_index(key_id)?,
 		mmr_index: None,
-		commit: Some(commit.to_hex()),
+		commit: Some(commit),
 		value: amount,
 		status: OutputStatus::Unconfirmed,
 		height,
@@ -1217,13 +1182,13 @@ fn receive_coinbase_with_binding<'a, T: ?Sized, C, K>(
 	keychain_mask: Option<&SecretKey>,
 	block_fees: &BlockFees,
 	binding_digest: Hash,
-) -> Result<(Output, TxKernel, BlockFees, Opening), Error>
+) -> Result<CbData, Error>
 where
 	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let (mut key_id, mut key_use) = match block_fees.key_id() {
+	let (mut key_id, mut key_use) = match block_fees.key_id.clone() {
 		Some(requested_key_id) => (requested_key_id, CoinbaseKeyUse::Requested),
 		None => (
 			keys::next_available_key(wallet, None)?,
@@ -1231,7 +1196,7 @@ where
 		),
 	};
 
-	let (key_id, out, kern, opening) = loop {
+	loop {
 		match receive_coinbase_with_key(
 			wallet,
 			secp,
@@ -1241,7 +1206,18 @@ where
 			key_use,
 			binding_digest,
 		) {
-			Ok((out, kern, opening)) => break (key_id, out, kern, opening),
+			Ok((output, kernel, coinbase_opening)) => {
+				debug!(
+					"receive_coinbase: built candidate output for key {}",
+					key_id
+				);
+				return Ok(CbData {
+					output,
+					kernel,
+					key_id: Some(key_id),
+					coinbase_opening,
+				});
+			}
 			Err(CoinbaseAttemptError::KeyUnavailable(e)) => {
 				warn!(
 					"Unable to use coinbase key_id={}: {}. Retrying with the next key.",
@@ -1252,19 +1228,7 @@ where
 			}
 			Err(CoinbaseAttemptError::Other(e)) => return Err(e),
 		}
-	};
-
-	debug!(
-		"receive_coinbase: built candidate output - {:?}, {}",
-		key_id.clone(),
-		key_id,
-	);
-
-	let mut block_fees = block_fees.clone();
-	block_fees.key_id = Some(key_id.clone());
-
-	debug!("receive_coinbase: {:?}", block_fees);
-	Ok((out, kern, block_fees, opening))
+	}
 }
 
 #[cfg(test)]
@@ -1324,7 +1288,7 @@ mod retrieve_tx_tests {
 
 			filter_recent_txs(&mut txs, 1, now).unwrap();
 			assert_eq!(
-				txs.iter().map(|tx| tx.id).collect::<Vec<_>>(),
+				txs.iter().map(|tx| tx.id).collect::<Vec<u32>>(),
 				vec![1, 2],
 				"four-day boundary for {tx_type:?}"
 			);
@@ -1336,12 +1300,18 @@ mod retrieve_tx_tests {
 mod retrieve_output_tests {
 	use super::*;
 
-	fn test_output(commit: Option<&str>) -> OutputData {
+	fn test_commitment() -> ValidatedCommitment {
+		"0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb"
+			.parse()
+			.unwrap()
+	}
+
+	fn test_output(commit: Option<ValidatedCommitment>) -> OutputData {
 		OutputData {
 			root_key_id: Identifier::zero(),
 			key_id: Identifier::zero(),
 			n_child: 0,
-			commit: commit.map(str::to_owned),
+			commit,
 			mmr_index: None,
 			value: 10,
 			status: OutputStatus::Unspent,
@@ -1354,8 +1324,9 @@ mod retrieve_output_tests {
 
 	#[test]
 	fn manual_lock_uses_cached_commitment_without_deriving() {
-		let output = test_output(Some("cached-commit"));
-		let locks = HashSet::from(["cached-commit".to_owned()]);
+		let commit = test_commitment();
+		let output = test_output(Some(commit));
+		let locks = parse_manual_locks(&[commit.to_hex().to_uppercase()]).unwrap();
 
 		let locked = is_output_manually_locked(&output, &locks, |_| {
 			panic!("a cached commitment must not be derived")
@@ -1368,12 +1339,12 @@ mod retrieve_output_tests {
 	#[test]
 	fn manual_lock_derives_missing_commitment() {
 		let output = test_output(None);
-		let locks = HashSet::from(["derived-commit".to_owned()]);
+		let locks = HashSet::from([test_commitment()]);
 		let mut derivations = 0;
 
 		let locked = is_output_manually_locked(&output, &locks, |_| {
 			derivations += 1;
-			Ok("derived-commit".to_owned())
+			Ok(test_commitment())
 		})
 		.unwrap();
 
@@ -1384,19 +1355,25 @@ mod retrieve_output_tests {
 	#[test]
 	fn empty_manual_lock_does_not_match_missing_commitment() {
 		let output = test_output(None);
-		let locks = HashSet::from([String::new()]);
-
-		let locked =
-			is_output_manually_locked(&output, &locks, |_| Ok("derived-commit".to_owned()))
-				.unwrap();
+		let locks = parse_manual_locks(&[String::new()]).unwrap();
+		let locked = is_output_manually_locked(&output, &locks, |_| {
+			panic!("empty lock list must not trigger derivation")
+		})
+		.unwrap();
 
 		assert!(!locked);
 	}
 
 	#[test]
+	fn manual_lock_rejects_a_malformed_restriction() {
+		let locks = [test_commitment().to_hex(), "00".repeat(33)];
+		assert!(parse_manual_locks(&locks).is_err());
+	}
+
+	#[test]
 	fn manual_lock_propagates_commitment_derivation_error() {
 		let output = test_output(None);
-		let locks = HashSet::from(["derived-commit".to_owned()]);
+		let locks = HashSet::from([test_commitment()]);
 
 		let error = is_output_manually_locked(&output, &locks, |_| {
 			Err(Error::GenericError("commit derivation failed".to_owned()))

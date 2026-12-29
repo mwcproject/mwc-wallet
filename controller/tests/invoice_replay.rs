@@ -37,8 +37,11 @@ fn check_archived_invoice_replay(tx_type: TxLogEntryType) -> Result<(), Error> {
 	// proxy makes an unexpected request fail immediately rather than hang.
 	drop(receiver);
 	let node = LocalWalletClient::new("invoice_replay", sender);
-	let mut wallet =
-		LMDBBackend::<_, ExtKeychain>::new(0, directory.path().to_str().unwrap(), node)?;
+	let mut wallet = LMDBBackend::<LocalWalletClient, ExtKeychain>::new(
+		0,
+		directory.path().to_str().unwrap(),
+		node,
+	)?;
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 	let keychain = ExtKeychain::from_seed(&secp, &[42; 32], true)?;
 	wallet.set_keychain(&secp, Box::new(keychain), false, false)?;

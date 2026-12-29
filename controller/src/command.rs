@@ -5588,7 +5588,7 @@ mod tests {
 			clear_faucet_proof_after_send(
 				context_id,
 				&successful_slate_id,
-				Ok::<_, &'static str>(7),
+				Ok::<i32, &'static str>(7),
 			),
 			Ok(7)
 		);
@@ -5603,7 +5603,7 @@ mod tests {
 			clear_faucet_proof_after_send(
 				context_id,
 				&failed_slate_id,
-				Err::<(), _>("send failed"),
+				Err::<(), &'static str>("send failed"),
 			),
 			Err("send failed")
 		);

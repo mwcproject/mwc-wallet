@@ -61,7 +61,7 @@ fn scan_archives_large_history_without_exhausting_lmdb() {
 			batch.save_tx_log_entry(entry, &parent).unwrap();
 			batch.commit().unwrap();
 		}
-		let entries: Vec<_> = w
+		let entries: Vec<TxLogEntry> = w
 			.tx_log_iter()
 			.unwrap()
 			.filter(|entry| entry.address.is_some())
@@ -107,7 +107,7 @@ fn scan_archives_large_history_without_exhausting_lmdb() {
 				.count(),
 			0
 		);
-		let archived: Vec<_> = w
+		let archived: Vec<TxLogEntry> = w
 			.tx_log_archive_iter()
 			.unwrap()
 			.filter(|entry| entry.address.is_some())

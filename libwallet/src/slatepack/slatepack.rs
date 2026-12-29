@@ -30,9 +30,8 @@ use std::io;
 use crate::proof::proofaddress;
 use crate::slate::{PaymentInfo, MAX_PARTICIPANT_MESSAGE_LEN};
 use mwc_wallet_util::mwc_core::consensus::WEEK_HEIGHT;
-use mwc_wallet_util::mwc_core::core::CommitWrapper;
 use mwc_wallet_util::mwc_core::core::{
-	FeeFields, Input, Inputs, KernelFeatures, Output, OutputFeatures, OutputIdentifier, TxKernel,
+	FeeFields, Input, Inputs, KernelFeatures, Output, OutputFeatures, TxKernel, ValidatedCommitment,
 };
 use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_crates::bitstream_io::{
@@ -871,16 +870,16 @@ impl Slatepack {
 
 		if write_inputs {
 			match &slate.tx_or_err()?.body.inputs {
-				Inputs::CommitOnly(commit_wrapper) => {
+				Inputs::CommitOnly(commits) => {
 					w.write(1, 0u8)?;
 					// Using stop bit because normally we have few inputs...
 					let mut has_data = false;
-					for commit in commit_wrapper {
+					for commit in commits {
 						if has_data {
 							w.write(1, 1u8)?; // go bit
 						}
 						// Len: constants::PEDERSEN_COMMITMENT_SIZE
-						w.write_bytes(&commit.commitment().0)?;
+						w.write_bytes(commit.as_bytes())?;
 						has_data = true;
 					}
 					w.write(1, 0u8)?; // stop bit
@@ -894,7 +893,7 @@ impl Slatepack {
 							w.write(1, 1u8)?; // go bit
 						}
 						w.write(1, inp.features as u8)?;
-						w.write_bytes(&inp.commit.0)?;
+						w.write_bytes(inp.commit.as_bytes())?;
 						has_data = true;
 					}
 					w.write(1, 0u8)?; // stop bit
@@ -907,10 +906,6 @@ impl Slatepack {
 			let mut has_data = false;
 			// Because usually expecting 1 output, it is better to use a stop symbol instead on length
 			for out in &slate.tx_or_err()?.body.outputs {
-				secp.validate_commitment(&out.identifier.commit)
-					.map_err(|_| {
-						Error::SlatepackEncodeError("Invalid output commitment".to_owned())
-					})?;
 				let proof_bytes = out.proof.bytes()?;
 				let proof_len = proof_bytes.len();
 				let maximum_proof_len = MAX_PROOF_SIZE.min(1023);
@@ -925,7 +920,7 @@ impl Slatepack {
 				}
 				// Feature can be only plain
 				// Len: constants::PEDERSEN_COMMITMENT_SIZE
-				w.write_bytes(&out.identifier.commit.0)?;
+				w.write_bytes(out.identifier.commit.as_bytes())?;
 				let proof_len: u32 = proof_len.try_into().map_err(|e| {
 					Error::DataOverflow(format!(
 						"Slatepack::write_slate_data, range proof length is too large, proof_len={} error={}",
@@ -959,14 +954,16 @@ impl Slatepack {
 					}
 				}
 				let is_response = write_participan_data_1 && !write_participan_data_0;
-				if secp.validate_commitment(&kernel.excess).is_err()
-					&& !(is_response && kernel.excess.0.iter().all(|byte| *byte == 0))
-				{
-					return Err(Error::SlatepackEncodeError(
-						"Invalid kernel excess".to_string(),
-					));
+				kernel
+					.validate_excess()
+					.map_err(|e| Error::SlatepackEncodeError(e.to_string()))?;
+				match &kernel.excess {
+					Some(excess) => w.write_bytes(excess.as_bytes())?,
+					None if is_response => w.write_bytes(&[0; PEDERSEN_COMMITMENT_SIZE])?,
+					None => {
+						return Err(Error::SlatepackEncodeError("Missing kernel excess".into()))
+					}
 				}
-				w.write_bytes(&kernel.excess.0)?;
 				let sig_dt = if kernel.excess_sig.is_valid(secp) {
 					kernel.excess_sig.serialize_compact(secp)?
 				} else if is_response && kernel.excess_sig == AggSigSignature::blank() {
@@ -1334,16 +1331,20 @@ impl Slatepack {
 		if read_inputs {
 			if r.read::<u8>(1)? == 0 {
 				// Inputs::CommitOnly  type
-				let mut input_commit: Vec<CommitWrapper> = vec![];
+				let mut commits = Vec::new();
 				loop {
 					let mut commit: [u8; PEDERSEN_COMMITMENT_SIZE] = [0; PEDERSEN_COMMITMENT_SIZE];
 					r.read_bytes(&mut commit)?;
-					input_commit.push(CommitWrapper::from(Commitment(commit)));
+					let commit =
+						ValidatedCommitment::new(secp, Commitment(commit)).map_err(|_| {
+							Error::SlatepackDecodeError("Invalid input commitment".to_owned())
+						})?;
+					commits.push(commit);
 					if r.read::<u8>(1)? == 0 {
 						break;
 					}
 				}
-				slate.tx_or_err_mut()?.body.inputs = Inputs::CommitOnly(input_commit);
+				slate.tx_or_err_mut()?.body.inputs = Inputs::CommitOnly(commits);
 			} else {
 				// Inputs::FeaturesAndCommit(Vec<Input>) type
 				let mut inputs: Vec<Input> = vec![];
@@ -1355,7 +1356,11 @@ impl Slatepack {
 					};
 					let mut commit: [u8; PEDERSEN_COMMITMENT_SIZE] = [0; PEDERSEN_COMMITMENT_SIZE];
 					r.read_bytes(&mut commit)?;
-					inputs.push(Input::new(of, Commitment(commit)));
+					let commit =
+						ValidatedCommitment::new(secp, Commitment(commit)).map_err(|_| {
+							Error::SlatepackDecodeError("Invalid input commitment".to_owned())
+						})?;
+					inputs.push(Input::new(of, commit));
 					if r.read::<u8>(1)? == 0 {
 						break;
 					}
@@ -1368,8 +1373,7 @@ impl Slatepack {
 			loop {
 				let mut commit: [u8; PEDERSEN_COMMITMENT_SIZE] = [0; PEDERSEN_COMMITMENT_SIZE];
 				r.read_bytes(&mut commit)?;
-				let commit = Commitment(commit);
-				secp.validate_commitment(&commit).map_err(|_| {
+				let commit = ValidatedCommitment::new(secp, Commitment(commit)).map_err(|_| {
 					Error::SlatepackDecodeError("Invalid output commitment".to_owned())
 				})?;
 
@@ -1395,13 +1399,11 @@ impl Slatepack {
 				r.read_bytes(proof_destination)?;
 				let proof = RangeProof::from_bytes(proof_destination)?;
 
-				slate.tx_or_err_mut()?.body.outputs.push(Output {
-					identifier: OutputIdentifier {
-						features: OutputFeatures::Plain,
-						commit,
-					},
+				slate.tx_or_err_mut()?.body.outputs.push(Output::new(
+					OutputFeatures::Plain,
+					commit,
 					proof,
-				});
+				));
 
 				if r.read::<u8>(1)? == 0 {
 					break;
@@ -1415,6 +1417,15 @@ impl Slatepack {
 
 				let mut excess: [u8; PEDERSEN_COMMITMENT_SIZE] = [0; PEDERSEN_COMMITMENT_SIZE];
 				r.read_bytes(&mut excess)?;
+				let excess = if excess == [0; PEDERSEN_COMMITMENT_SIZE] {
+					None
+				} else {
+					Some(
+						ValidatedCommitment::new(secp, Commitment(excess)).map_err(|_| {
+							Error::SlatepackDecodeError("Invalid kernel excess".into())
+						})?,
+					)
+				};
 
 				let mut signature: [u8; 64] = [0; 64];
 				r.read_bytes(&mut signature)?;
@@ -1428,7 +1439,7 @@ impl Slatepack {
 					AggSigSignature::from_compact(secp, &signature)?
 				};
 
-				slate.tx_or_err_mut()?.body.kernels.push(TxKernel {
+				let kernel = TxKernel {
 					features: KernelFeatures::Plain {
 						fee: FeeFields::try_from(fee).map_err(|e| {
 							Error::DataOverflow(format!(
@@ -1437,9 +1448,13 @@ impl Slatepack {
 							))
 						})?,
 					},
-					excess: Commitment(excess),
+					excess,
 					excess_sig,
-				});
+				};
+				kernel
+					.validate_excess()
+					.map_err(|e| Error::SlatepackDecodeError(e.to_string()))?;
+				slate.tx_or_err_mut()?.body.kernels.push(kernel);
 
 				if r.read::<u8>(1)? == 0 {
 					break;
@@ -1618,7 +1633,7 @@ impl Slatepack {
 		if !participants_complete {
 			if slate.tx_or_err()?.body.kernels.is_empty() {
 				let mut kernel = TxKernel::with_features(slate.kernel_features()?)?;
-				kernel.excess = slate.calc_excess(secp)?;
+				kernel.excess = Some(slate.calc_excess(secp)?);
 				// Initial compact Slatepacks omit their kernel from the payload. Rebuild
 				// its known excess, but keep the all-zero signature as "none" because
 				// the other participant has not signed the partial transaction yet.
@@ -1629,7 +1644,7 @@ impl Slatepack {
 
 		let excess = slate.calc_excess(secp)?;
 		let mut kernel = TxKernel::with_features(slate.kernel_features()?)?;
-		kernel.excess = excess;
+		kernel.excess = Some(excess);
 		kernel.excess_sig = slate.finalize_signature(context_id, secp)?;
 
 		// Updating tx kernel and offset with what slate has

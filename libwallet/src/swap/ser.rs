@@ -13,12 +13,17 @@
 // limitations under the License.
 
 use crate::swap::Error;
+use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
+use mwc_wallet_util::mwc_core::libtx::secp_ser;
+pub use mwc_wallet_util::mwc_core::libtx::secp_ser::{
+	option_sig_serde::serialize as option_sig_to_hex, sig_serde::serialize as sig_to_hex,
+};
 use mwc_wallet_util::mwc_crates::hex::{self, FromHex};
 use mwc_wallet_util::mwc_crates::secp::AggSigSignature;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
+use mwc_wallet_util::mwc_crates::secp::constants::{AGG_SIGNATURE_SIZE, PEDERSEN_COMMITMENT_SIZE};
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
-use mwc_wallet_util::mwc_crates::serde::{Deserialize, Deserializer, Serializer};
+use mwc_wallet_util::mwc_crates::serde::{de, Deserialize, Deserializer, Serializer};
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
 use mwc_wallet_util::mwc_util::ToHex;
 
@@ -40,45 +45,28 @@ where
 	Vec::from_hex(&s).map_err(D::Error::custom)
 }
 
-/// Serialize Commitment as HEX string
-pub fn commit_to_hex<S>(key: &Commitment, serializer: S) -> Result<S::Ok, S::Error>
-where
-	S: Serializer,
-{
-	serializer.serialize_str(&hex::encode(key.0.to_vec()))
-}
-
-/// Deserialize Commitment from HEX string
-fn commit_from_hex_string(s: String) -> Result<Commitment, Error> {
-	let v = Vec::from_hex(&s)
-		.map_err(|e| Error::Generic(format!("Unable to parse commit from HEX, {}", e)))?;
-	Ok(Commitment::from_vec(v)?)
-}
-
-/// Serialize Option<Commitment> as a HEX String
-pub fn option_commit_to_hex<S>(key: &Option<Commitment>, serializer: S) -> Result<S::Ok, S::Error>
-where
-	S: Serializer,
-{
-	match key {
-		Some(inner) => commit_to_hex(&inner, serializer),
-		None => serializer.serialize_none(),
+fn commit_from_hex_string(encoded: String) -> Result<ValidatedCommitment, Error> {
+	// Swap fields require bare hex, even though ordinary wallet JSON also accepts 0x.
+	if encoded.len() != 2 * PEDERSEN_COMMITMENT_SIZE {
+		return Err(Error::Generic("Invalid swap commitment length".to_owned()));
 	}
+	encoded
+		.parse()
+		.map_err(|_| Error::Generic("Invalid swap commitment".to_owned()))
 }
 
-/// Deserialized HEX string to Option<Commitment>
-pub fn option_commit_from_hex<'a, D>(deserializer: D) -> Result<Option<Commitment>, D::Error>
+/// Decode an optional strict hex commitment from a swap message.
+pub fn option_commit_from_hex<'a, D>(
+	deserializer: D,
+) -> Result<Option<ValidatedCommitment>, D::Error>
 where
 	D: Deserializer<'a>,
 {
 	use mwc_wallet_util::mwc_crates::serde::de::Error;
-	let opt: Option<String> = Option::deserialize(deserializer)?;
-	match opt {
-		Some(s) => commit_from_hex_string(s)
-			.map(|p| Some(p))
-			.map_err(D::Error::custom),
-		None => Ok(None),
-	}
+	Option::<String>::deserialize(deserializer)?
+		.map(commit_from_hex_string)
+		.transpose()
+		.map_err(D::Error::custom)
 }
 
 /// PublicKey serialize as a HEX string
@@ -202,69 +190,27 @@ where
 	}
 }
 
-/// Serialize Signature to HEX
-pub fn sig_to_hex<S>(sig: &AggSigSignature, serializer: S) -> Result<S::Ok, S::Error>
-where
-	S: Serializer,
-{
-	let secp = Secp256k1::with_caps(ContextFlag::None).map_err(|e| {
-		mwc_wallet_util::mwc_crates::serde::ser::Error::custom(format!(
-			"Unable create secp context, {}",
-			e
-		))
-	})?;
-	let sig_ser = sig.serialize_compact(&secp).map_err(|e| {
-		mwc_wallet_util::mwc_crates::serde::ser::Error::custom(format!(
-			"Unable serialize signature, {}",
-			e
-		))
-	})?;
-	serializer.serialize_str(sig_ser.to_hex().as_str())
-}
-
-fn sig_from_hex_string(secp: &Secp256k1, s: String) -> Result<AggSigSignature, Error> {
-	let v = Vec::from_hex(&s)
-		.map_err(|e| Error::Generic(format!("Unable to parse signature from HEX, {}", e)))?;
-	let sig = AggSigSignature::from_compact(secp, &v[..])?;
-	Ok(sig)
-}
-
-/// Deseroalize Signature from HEX string
-pub fn sig_from_hex<'a, D>(deserializer: D) -> Result<AggSigSignature, D::Error>
-where
-	D: Deserializer<'a>,
-{
-	use mwc_wallet_util::mwc_crates::serde::de::Error;
-	let s = String::deserialize(deserializer)?;
-	let secp = Secp256k1::with_caps(ContextFlag::None).map_err(D::Error::custom)?;
-	sig_from_hex_string(&secp, s).map_err(D::Error::custom)
-}
-
-/// Serialize Option<Signature> to HEX string
-pub fn option_sig_to_hex<S>(sig: &Option<AggSigSignature>, serializer: S) -> Result<S::Ok, S::Error>
-where
-	S: Serializer,
-{
-	match sig {
-		Some(inner) => sig_to_hex(&inner, serializer),
-		None => serializer.serialize_none(),
+// Swap signatures require bare compact hex. The core codec checks the
+// signature encoding and rejects the blank placeholder used in partial slates.
+fn sig_from_hex_string<E: de::Error>(s: String) -> Result<AggSigSignature, E> {
+	if s.len() != 2 * AGG_SIGNATURE_SIZE {
+		return Err(E::invalid_length(s.len(), &"128 hex characters"));
 	}
+	secp_ser::sig_serde::deserialize(de::value::StringDeserializer::<E>::new(s))
 }
 
-/// Deserialize Option<Signature> from HEX string
-pub fn option_sig_from_hex<'a, D>(deserializer: D) -> Result<Option<AggSigSignature>, D::Error>
-where
-	D: Deserializer<'a>,
-{
-	use mwc_wallet_util::mwc_crates::serde::de::Error;
-	let opt: Option<String> = Option::deserialize(deserializer)?;
-	let secp = Secp256k1::with_caps(ContextFlag::None).map_err(D::Error::custom)?;
-	match opt {
-		Some(s) => sig_from_hex_string(&secp, s)
-			.map(|sig| Some(sig))
-			.map_err(D::Error::custom),
-		None => Ok(None),
-	}
+/// Deserialize a compact swap signature.
+pub fn sig_from_hex<'a, D: Deserializer<'a>>(deserializer: D) -> Result<AggSigSignature, D::Error> {
+	sig_from_hex_string(String::deserialize(deserializer)?)
+}
+
+/// Deserialize an optional compact swap signature.
+pub fn option_sig_from_hex<'a, D: Deserializer<'a>>(
+	deserializer: D,
+) -> Result<Option<AggSigSignature>, D::Error> {
+	Option::<String>::deserialize(deserializer)?
+		.map(sig_from_hex_string)
+		.transpose()
 }
 
 #[cfg(test)]
@@ -273,24 +219,55 @@ mod tests {
 
 	#[test]
 	fn malformed_hex_errors_do_not_echo_peer_input() {
-		let secp = Secp256k1::with_caps(ContextFlag::None).unwrap();
 		for hostile in [
 			"g\n\u{001b}[2J\u{202e}".repeat(1_024),
 			"\n\u{001b}".to_string(),
 		] {
 			let errors = [
-				commit_from_hex_string(hostile.clone()).unwrap_err(),
-				pubkey_from_hex_string(hostile.clone()).unwrap_err(),
-				sig_from_hex_string(&secp, hostile.clone()).unwrap_err(),
+				commit_from_hex_string(hostile.clone())
+					.unwrap_err()
+					.to_string(),
+				pubkey_from_hex_string(hostile.clone())
+					.unwrap_err()
+					.to_string(),
+				sig_from_hex_string::<de::value::Error>(hostile.clone())
+					.unwrap_err()
+					.to_string(),
 			];
 			for error in errors {
-				let error = error.to_string();
 				assert!(!error.contains(&hostile));
 				assert!(!error.chars().any(char::is_control));
 				assert!(!error.contains('\u{202e}'));
 				assert!(error.len() < 256);
 			}
 		}
+	}
+
+	#[test]
+	fn swap_hex_fields_keep_their_strict_wire_format() {
+		let commit = "0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb";
+		let sig = concat!(
+			"86180705ccdc4fed4c6c1010379b48062d0342ff451c74886e3dcf64d719c77b",
+			"829ff75c6cab39dc8f2e082852add9b10232cc8859b5a32d46ae543e1ce71d9d",
+		);
+		assert_eq!(
+			commit_from_hex_string(commit.to_uppercase())
+				.unwrap()
+				.to_hex(),
+			commit
+		);
+		let decoded = sig_from_hex_string::<de::value::Error>(sig.to_uppercase()).unwrap();
+		let encoded = sig_to_hex(
+			&decoded,
+			mwc_wallet_util::mwc_crates::serde_json::value::Serializer,
+		)
+		.unwrap();
+		assert_eq!(encoded, sig);
+		for prefix in ["0x", " "] {
+			assert!(commit_from_hex_string(format!("{prefix}{commit}")).is_err());
+			assert!(sig_from_hex_string::<de::value::Error>(format!("{prefix}{sig}")).is_err());
+		}
+		assert!(sig_from_hex_string::<de::value::Error>("00".repeat(AGG_SIGNATURE_SIZE)).is_err());
 	}
 
 	#[test]

@@ -18,7 +18,7 @@ extern crate mwc_wallet_util;
 
 use mwc_wallet_impls::test_framework::LocalWalletClient;
 use mwc_wallet_libwallet::{foreign, BlockFees, Error, OutputData, OutputStatus};
-use mwc_wallet_util::mwc_core::core::{hash::Hash, Transaction};
+use mwc_wallet_util::mwc_core::core::{hash::Hash, Committed, Transaction};
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_keychain::{ExtKeychain, Keychain};
 use mwc_wallet_util::mwc_util::{ToHex, ZeroingString};
@@ -61,7 +61,7 @@ fn coinbase_key_reuse_test_impl(test_dir: &str) -> Result<(), Error> {
 			root_key_id: parent_key_id,
 			key_id: key_id.clone(),
 			n_child: mwc_wallet_libwallet::internal::keys::output_child_index(&key_id)?,
-			commit: Some(commit.to_hex()),
+			commit: Some(commit),
 			mmr_index: None,
 			value,
 			status: OutputStatus::Unconfirmed,
@@ -115,7 +115,7 @@ fn coinbase_key_reuse_test_impl(test_dir: &str) -> Result<(), Error> {
 			root_key_id: parent_key_id,
 			key_id: key_id.clone(),
 			n_child: mwc_wallet_libwallet::internal::keys::output_child_index(&key_id)?,
-			commit: Some(commit.to_hex()),
+			commit: Some(commit),
 			mmr_index: None,
 			value,
 			status: OutputStatus::Unconfirmed,
@@ -274,7 +274,6 @@ fn scan_older_coinbase_job(
 	use mwc_wallet_impls::test_framework;
 	use mwc_wallet_libwallet::{InitTxArgs, TxLogEntryType};
 	use mwc_wallet_util::mwc_core::consensus;
-	use mwc_wallet_util::mwc_core::core::Committed;
 
 	let tx_pool = Arc::new(Mutex::new(Vec::<Transaction>::new()));
 	let mut wallet_proxy = create_wallet_proxy(test_dir.into(), tx_pool.clone());
@@ -316,12 +315,11 @@ fn scan_older_coinbase_job(
 		.iter()
 		.find(|out| out.is_coinbase())
 		.unwrap()
-		.commitment();
+		.identifier
+		.commit;
 	let output_a = {
 		wallet_inst!(wallet, w);
-		w.iter()?
-			.find(|out| out.commit.as_deref() == Some(commit_a.to_hex().as_str()))
-			.unwrap()
+		w.iter()?.find(|out| out.commit == Some(commit_a)).unwrap()
 	};
 	let request_b = BlockFees {
 		fees: 1_000_000,
@@ -335,7 +333,7 @@ fn scan_older_coinbase_job(
 	};
 	let key_b = coinbase_b.key_id.clone().unwrap();
 	assert_eq!(key_b == output_a.key_id, reuse_key);
-	assert_ne!(coinbase_b.output.commitment(), commit_a);
+	assert_ne!(coinbase_b.output.identifier.commit, commit_a);
 	{
 		wallet_inst!(wallet, w);
 		let count = w.iter()?.count();
@@ -366,7 +364,7 @@ fn scan_older_coinbase_job(
 		wallet_inst!(wallet, w);
 		assert_eq!(
 			w.get(&key_b, &None)?.commit,
-			Some(coinbase_b.output.commitment().to_hex())
+			Some(coinbase_b.output.identifier.commit)
 		);
 		if !reuse_key {
 			assert_eq!(w.get(&output_a.key_id, &None)?, output_a);
@@ -406,7 +404,7 @@ fn scan_older_coinbase_job(
 			Ok(api.scan(m, Some(1), None, false)?)
 		})?;
 		wallet_inst!(wallet, w);
-		let recovered: Vec<_> = w
+		let recovered: Vec<OutputData> = w
 			.iter()?
 			.filter(|out| out.commit == output_a.commit)
 			.collect();
@@ -417,7 +415,7 @@ fn scan_older_coinbase_job(
 		assert_eq!(recovered.height, 4);
 		assert_eq!(recovered.value, consensus::reward(0, 0, 4)?);
 		assert!(recovered.mmr_index.is_some());
-		let logs: Vec<_> = w
+		let logs: Vec<mwc_wallet_libwallet::TxLogEntry> = w
 			.tx_log_iter()?
 			.filter(|tx| tx.output_commits.contains(&commit_a))
 			.collect();
@@ -443,8 +441,8 @@ fn scan_older_coinbase_job(
 				&parent,
 				&Some(std::collections::HashSet::from([coinbase_b
 					.output
-					.commitment()
-					.to_hex()])),
+					.identifier
+					.commit])),
 				false,
 				0,
 				1,
@@ -475,7 +473,7 @@ fn scan_older_coinbase_job(
 	{
 		wallet_inst!(wallet, w);
 		assert!(w.get(&key_b, &None).is_err());
-		let outputs: Vec<_> = w
+		let outputs: Vec<OutputData> = w
 			.iter()?
 			.filter(|out| out.commit == output_a.commit)
 			.collect();
@@ -512,10 +510,10 @@ fn scan_older_coinbase_job(
 		api.post_tx(m, &tx, false)?;
 		Ok(tx)
 	})?;
-	let inputs: Vec<_> = tx.inputs_committed()?.collect::<Result<_, _>>()?;
+	let inputs: Vec<&mwc_wallet_util::mwc_core::core::ValidatedCommitment> = tx.inputs_committed().collect();
 	assert_eq!(
 		inputs,
-		vec![commit_a],
+		vec![&commit_a],
 		"the spend must use A, not fee variant B"
 	);
 	chain.validate_tx(&tx)?;

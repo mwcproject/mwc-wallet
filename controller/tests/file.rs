@@ -204,7 +204,10 @@ fn file_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 			let secret = SecretKey::from_slice(&secp, &[key_byte; 32]).unwrap();
 			let commit = secp.commit(1, secret).unwrap();
 			tx = tx
-				.with_input(0, Input::new(OutputFeatures::Plain, commit))
+				.with_input(
+					0,
+					Input::new(OutputFeatures::Plain, commit.try_into().unwrap()),
+				)
 				.unwrap();
 		}
 		*max_weight_slate.tx_or_err_mut()? = tx;

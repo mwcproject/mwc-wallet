@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
 use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Message, Secp256k1};
 use mwc_wallet_util::mwc_util;
 use std::convert::TryInto;
@@ -179,17 +179,14 @@ impl Hex<SecretKey, Zeroizing<String>> for SecretKey {
 	}
 }
 
-impl Hex<Commitment> for Commitment {
-	fn from_hex(secp: &Secp256k1, str: &str) -> Result<Commitment, Error> {
-		let data = mwc_util::from_hex(str)
-			.map_err(|_| Error::HexError("Unable to decode commitment HEX".to_string()))?;
-		let commitment = Commitment::from_vec(data)?;
-		secp.validate_commitment(&commitment)?;
-		Ok(commitment)
+impl Hex<ValidatedCommitment> for ValidatedCommitment {
+	fn from_hex(_secp: &Secp256k1, text: &str) -> Result<ValidatedCommitment, Error> {
+		text.parse()
+			.map_err(|_| Error::HexError("Unable to decode commitment HEX".to_string()))
 	}
 
 	fn to_hex(&self, _secp: &Secp256k1) -> Result<String, Error> {
-		Ok(mwc_util::to_hex(&self.0))
+		Ok(mwc_util::to_hex(self.as_bytes()))
 	}
 }
 
@@ -229,7 +226,7 @@ mod tests {
 			)),
 			parse_error(ed25519_dalek::Signature::from_hex(&secp, terminal_payload)),
 			parse_error(SecretKey::from_hex(&secp, terminal_payload)),
-			parse_error(Commitment::from_hex(&secp, terminal_payload)),
+			parse_error(ValidatedCommitment::from_hex(&secp, terminal_payload)),
 		];
 
 		for error in errors {
@@ -272,6 +269,6 @@ mod tests {
 		let secp = Secp256k1::new().unwrap();
 		let invalid_commitment = mwc_util::to_hex(&[0u8; 33]);
 
-		assert!(Commitment::from_hex(&secp, &invalid_commitment).is_err());
+		assert!(ValidatedCommitment::from_hex(&secp, &invalid_commitment).is_err());
 	}
 }

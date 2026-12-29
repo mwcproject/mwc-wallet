@@ -1928,7 +1928,7 @@ mod tests {
 		encoded.extend_from_slice(json);
 		for length in [7, encoded.len() - 1] {
 			assert!(matches!(
-				ser::deserialize_network_default::<Context, _>(0, &mut &encoded[..length], true),
+				ser::deserialize_network_default::<Context, &[u8]>(0, &mut &encoded[..length], true),
 				Err(ser::Error::IOErr(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
 			));
 		}
@@ -1936,7 +1936,7 @@ mod tests {
 		for length in [ser::READ_CHUNK_LIMIT as u64 + 1, u64::MAX] {
 			let prefix = length.to_be_bytes();
 			assert!(matches!(
-				ser::deserialize_network_default::<Context, _>(0, &mut &prefix[..], true),
+				ser::deserialize_network_default::<Context, &[u8]>(0, &mut &prefix[..], true),
 				Err(ser::Error::TooLargeReadErr(_))
 			));
 		}

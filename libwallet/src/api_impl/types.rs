@@ -18,9 +18,8 @@
 use crate::proof::proofaddress::ProvableAddress;
 use crate::slate_versions::SlateVersion;
 use crate::types::OutputData;
-use mwc_wallet_util::mwc_core::core::Output;
+use mwc_wallet_util::mwc_core::core::{Output, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::libtx::secp_ser;
-use mwc_wallet_util::mwc_crates::secp::pedersen;
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
 use mwc_wallet_util::mwc_keychain::{BlindingFactor, Identifier};
@@ -534,13 +533,6 @@ pub struct BlockFees {
 	pub binding_digest: String,
 }
 
-impl BlockFees {
-	/// return key id
-	pub fn key_id(&self) -> Option<Identifier> {
-		self.key_id.clone()
-	}
-}
-
 /// Map Outputdata to commits
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(crate = "serde")]
@@ -548,11 +540,7 @@ pub struct OutputCommitMapping {
 	/// Output Data
 	pub output: OutputData,
 	/// The commit
-	#[serde(
-		serialize_with = "secp_ser::as_hex",
-		deserialize_with = "secp_ser::commitment_from_hex"
-	)]
-	pub commit: pedersen::Commitment,
+	pub commit: ValidatedCommitment,
 }
 
 /// Node height result

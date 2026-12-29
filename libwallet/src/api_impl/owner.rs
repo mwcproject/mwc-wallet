@@ -19,7 +19,7 @@ use mwc_wallet_util::mwc_crates::uuid::Uuid;
 
 use crate::proof::crypto::Hex;
 use mwc_wallet_util::Mutex;
-use mwc_wallet_util::mwc_core::core::{Output, OutputFeatures, Transaction};
+use mwc_wallet_util::mwc_core::core::{Committed, Output, OutputFeatures, Transaction, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::libtx::proof;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 use mwc_wallet_util::mwc_keychain::ViewKey;
@@ -28,7 +28,6 @@ use mwc_wallet_util::mwc_util;
 use mwc_wallet_util::mwc_crates::secp::EcdsaSignature;
 use mwc_wallet_util::mwc_crates::secp::Message;
 use mwc_wallet_util::mwc_crates::secp::key::PublicKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
 use mwc_wallet_util::mwc_keychain::{BlindingFactor, Identifier, Keychain, SwitchCommitmentType};
@@ -63,7 +62,6 @@ use std::sync::Arc;
 const USER_MESSAGE_MAX_LEN: usize = 1000; // We can keep messages as long as we need unless the slate will be too large to operate. 1000 symbols should be enough to keep everybody happy
 use crate::proof::proofaddress;
 use crate::proof::proofaddress::ProvableAddress;
-use mwc_wallet_util::mwc_core::core::Committed;
 use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_crates::log::{debug, error, info};
 use mwc_wallet_util::mwc_util::from_hex;
@@ -431,17 +429,16 @@ fn permitted_send_outputs<'a, T: ?Sized, C, K>(
 	parent: &Identifier,
 	allowed: &Option<HashSet<String>>,
 	excluded: &HashSet<String>,
-) -> Result<Option<HashSet<String>>, Error>
+) -> Result<Option<HashSet<ValidatedCommitment>>, Error>
 where
 	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	// API callers can supply either hex case. Match the wallet's canonical
-	// encoding and reject malformed restrictions before selecting any inputs.
-	let normalize = |set: &HashSet<String>| -> Result<HashSet<String>, Error> {
+	// Validate restrictions before selecting inputs, regardless of hex case.
+	let normalize = |set: &HashSet<String>| -> Result<HashSet<ValidatedCommitment>, Error> {
 		set.iter()
-			.map(|s| Commitment::from_hex(secp, s)?.to_hex(secp))
+			.map(|s| ValidatedCommitment::from_hex(secp, s))
 			.collect()
 	};
 	let excluded = normalize(excluded)?;
@@ -455,14 +452,7 @@ where
 		if out.root_key_id != *parent {
 			continue;
 		}
-		let commit = match out.commit {
-			Some(commit) => commit,
-			None => mwc_util::to_hex(
-				&keychain
-					.commit(secp, out.value, &out.key_id, SwitchCommitmentType::Regular)?
-					.0,
-			),
-		};
+		let commit = out.commitment(secp, &keychain)?;
 		if !excluded.contains(&commit)
 			&& allowed
 				.as_ref()
@@ -507,9 +497,8 @@ where
 		None => w.parent_key_id(),
 	};
 
-	let original_outputs = args.outputs.clone();
 	let mut args = args.clone();
-	args.outputs = permitted_send_outputs(
+	let permitted_outputs = permitted_send_outputs(
 		w,
 		secp,
 		keychain_mask,
@@ -527,7 +516,7 @@ where
 			args.max_outputs,
 			true,
 			&parent_key_id,
-			&args.outputs,
+			&permitted_outputs,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
 			0,
@@ -572,7 +561,7 @@ where
 			args.num_change_outputs,
 			args.selection_strategy_is_use_all,
 			&parent_key_id,
-			&args.outputs,
+			&permitted_outputs,
 			routputs,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
@@ -604,6 +593,7 @@ where
 			&mut slate,
 			h,
 			&args,
+			&permitted_outputs,
 			sanitized_message,
 			&parent_key_id,
 			#[cfg(feature = "test-support")]
@@ -628,19 +618,13 @@ where
 			true,
 			#[cfg(feature = "test-support")]
 			use_test_rng,
-			&args.outputs,
+			&permitted_outputs,
 			routputs,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
 			args.amount_includes_fee.unwrap_or(false),
 		)?
 	};
-
-	if let Some(late) = context.late_lock_args.as_mut() {
-		// Persist the caller's restriction, not the transient maturity-independent
-		// allowlist derived from exclusions. Future unlocked inputs remain usable.
-		late.outputs = original_outputs;
-	}
 
 	// Inputs and change are now known, but the recipient outputs are still
 	// missing. Only a requested SP exchange needs this transport size budget.
@@ -719,16 +703,9 @@ where
 	}
 
 	// mwc713 payment proof support.
-	context.input_commits = slate
-		.tx_or_err()?
-		.inputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	context.output_commits = slate
-		.tx_or_err()?
-		.outputs()
-		.iter()
-		.map(|o| o.commitment())
-		.collect();
+	let tx = slate.tx_or_err()?;
+	context.input_commits = tx.inputs_committed().copied().collect();
+	context.output_commits = tx.outputs_committed().copied().collect();
 
 	// Reserve non-late sender inputs before returning from initialization, while
 	// the wallet and global coin-selection locks are still held. The outputs
@@ -1023,8 +1000,7 @@ where
 	K: Keychain + 'a,
 {
 	let tx = slate.tx_or_err()?;
-	let initial_inputs = tx.inputs_committed()?.collect::<Result<Vec<_>, _>>()?;
-	if !initial_inputs.is_empty() {
+	if !tx.body.inputs.is_empty() {
 		return Err(Error::SlateValidation(
 			"locally issued initial invoice contains unexpected inputs".to_owned(),
 		));
@@ -1038,7 +1014,7 @@ where
 	}
 	let mut expected_output_commits = Vec::with_capacity(context_outputs.len());
 	for (id, _, amount) in context_outputs {
-		expected_output_commits.push(w.calc_commit(secp, keychain_mask, amount, &id)?);
+		expected_output_commits.push(w.calc_commit(secp, keychain_mask, *amount, id)?);
 	}
 
 	// Compact slatepack transport is allowed to omit all transaction elements.
@@ -1056,11 +1032,10 @@ where
 		));
 	}
 
-	let mut actual_output_commits: Vec<Commitment> =
-		tx.outputs().iter().map(Output::commitment).collect();
-	actual_output_commits.sort_unstable();
-	expected_output_commits.sort_unstable();
-	if actual_output_commits != expected_output_commits {
+	let mut actual_output_commits: Vec<&ValidatedCommitment> = tx.outputs_committed().collect();
+	actual_output_commits.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+	expected_output_commits.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+	if !actual_output_commits.into_iter().eq(&expected_output_commits) {
 		return Err(Error::SlateValidation(
 			"locally issued initial invoice altered issuer outputs".to_owned(),
 		));
@@ -1300,16 +1275,9 @@ where
 	)?;
 
 	// Updating context with inputs/outputs  Will need that for slate validation
-	context.input_commits = ret_slate
-		.tx_or_err()?
-		.inputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	context.output_commits = ret_slate
-		.tx_or_err()?
-		.outputs()
-		.iter()
-		.map(|o| o.commitment())
-		.collect();
+	let tx = ret_slate.tx_or_err()?;
+	context.input_commits = tx.inputs_committed().copied().collect();
+	context.output_commits = tx.outputs_committed().copied().collect();
 
 	// Reserve selected inputs now, while the wallet lock that serializes coin
 	// selection is still held. A TxSession owns its reservation directly; the
@@ -1538,7 +1506,7 @@ where
 		if let Some(exclusions) = current_exclusions {
 			args.excluded_outputs.extend(exclusions.iter().cloned());
 		}
-		args.outputs = permitted_send_outputs(
+		let permitted_outputs = permitted_send_outputs(
 			w,
 			secp,
 			keychain_mask,
@@ -1579,7 +1547,7 @@ where
 			use_test_rng,
 			#[cfg(feature = "test-support")]
 			true,
-			&args.outputs,
+			&permitted_outputs,
 			1,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
@@ -3117,7 +3085,7 @@ where
 		(commit, proof)
 	};
 
-	let output = Output::new(features, commit, proof);
+	let output = Output::new(features, ValidatedCommitment::new(secp, commit)?, proof);
 
 	Ok(BuiltOutput {
 		blind: BlindingFactor::from_secret_key(blind),

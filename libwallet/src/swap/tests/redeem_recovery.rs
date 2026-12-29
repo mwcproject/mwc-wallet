@@ -1,7 +1,6 @@
 //! Redemptions must remain observable when their legacy scriptSig changes the txid.
 
 use super::*;
-use bitcoin_lib::blockdata::script::Instruction;
 use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Message as SecpMessage};
 
 fn setup() -> Secp256k1 {
@@ -24,7 +23,7 @@ fn malleate_redeem(transaction: &BitcoinTransaction) -> BitcoinTransaction {
 	let instructions = changed.input[0]
 		.script_sig
 		.instructions_minimal()
-		.collect::<Result<Vec<_>, _>>()
+		.collect::<Result<Vec<Instruction>, ScriptError>>()
 		.unwrap();
 	assert!(matches!(instructions[3], Instruction::PushBytes([0x80])));
 	assert_ne!(transaction.txid().unwrap(), changed.txid().unwrap());
@@ -40,7 +39,7 @@ fn verify_signatures(secp: &Secp256k1, swap: &Swap, transaction: &BitcoinTransac
 		let instructions = input
 			.script_sig
 			.instructions_minimal()
-			.collect::<Result<Vec<_>, _>>()
+			.collect::<Result<Vec<Instruction>, ScriptError>>()
 			.unwrap();
 		let Instruction::PushBytes(script) = instructions[4] else {
 			panic!("missing redeem script")

@@ -415,7 +415,7 @@ mod tests {
 			);
 			let headers = server.join().unwrap();
 			assert_eq!(result.unwrap(), ("{}".to_string(), true));
-			let hosts: Vec<_> = headers
+			let hosts: Vec<&str> = headers
 				.lines()
 				.filter_map(|line| line.strip_prefix("Host: "))
 				.collect();

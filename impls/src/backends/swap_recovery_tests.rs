@@ -14,7 +14,7 @@ use mwc_wallet_libwallet::swap::owner_swap::process_seller_lock_for_test;
 use mwc_wallet_libwallet::swap::types::{RoleContext, SwapTransactionsConfirmations};
 use mwc_wallet_libwallet::swap::{Context, Error, Swap, swap};
 use mwc_wallet_libwallet::transaction_preflight::{MempoolAcceptRequest, MempoolAcceptResponse};
-use mwc_wallet_libwallet::{OutputData, OutputStatus, TxLogEntryType, WalletBackend};
+use mwc_wallet_libwallet::{OutputData, OutputStatus, TxLogEntry, TxLogEntryType, WalletBackend};
 use mwc_wallet_util::mwc_core::{consensus, global};
 use mwc_wallet_util::mwc_crates::{
 	blake2_rfc::blake2b,
@@ -23,7 +23,6 @@ use mwc_wallet_util::mwc_crates::{
 	serial_test::{self, serial},
 };
 use mwc_wallet_util::mwc_keychain::{ExtKeychain, Keychain};
-use mwc_wallet_util::mwc_util::ToHex;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -81,7 +80,7 @@ impl Fixture {
 						&input.key_id,
 					)
 					.unwrap(),
-					commit: Some(commit.to_hex()),
+					commit: Some(commit),
 					mmr_index: input.mmr_index,
 					value: input.amount,
 					status: OutputStatus::Unspent,
@@ -176,7 +175,7 @@ fn swap_lock_deadline_after_reservation_releases_wallet_inputs() {
 	.unwrap();
 	assert_eq!(result.next_state_id, StateId::SellerCancelled);
 	f.assert_inputs(OutputStatus::Unspent);
-	let logs: Vec<_> = f.wallet.tx_log_iter().unwrap().collect();
+	let logs: Vec<TxLogEntry> = f.wallet.tx_log_iter().unwrap().collect();
 	assert_eq!(logs.len(), 1);
 	assert_eq!(logs[0].tx_type, TxLogEntryType::TxSentCancelled);
 	let change = &f.context.unwrap_seller().unwrap().change_output;
@@ -244,7 +243,7 @@ fn swap_lock_persistence_failure_releases_inputs_and_allows_retry() {
 		);
 		assert!(f.swap.posted_lock.is_none());
 		f.assert_inputs(OutputStatus::Unspent);
-		let logs: Vec<_> = f.wallet.tx_log_iter().unwrap().collect();
+		let logs: Vec<TxLogEntry> = f.wallet.tx_log_iter().unwrap().collect();
 		assert_eq!(logs.len(), attempt);
 		assert!(
 			logs.iter()
@@ -279,7 +278,7 @@ fn swap_lock_failure_does_not_confirm_inputs_without_mmr_indices() {
 	);
 	assert!(f.swap.posted_lock.is_none());
 	f.assert_inputs(OutputStatus::Unconfirmed);
-	let logs: Vec<_> = f.wallet.tx_log_iter().unwrap().collect();
+	let logs: Vec<TxLogEntry> = f.wallet.tx_log_iter().unwrap().collect();
 	assert_eq!(logs.len(), 1);
 	assert_eq!(logs[0].tx_type, TxLogEntryType::TxSentCancelled);
 }

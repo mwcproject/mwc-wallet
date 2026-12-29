@@ -183,22 +183,21 @@ fn validate_slatepack_response(
 	slatepack: &Slatepacker,
 	policy: &SlatepackResponsePolicy,
 ) -> Result<(), Error> {
-	if slatepack.get_sender() != Some(policy.expected_sender) {
+	if slatepack.sender.as_ref() != Some(&policy.expected_sender) {
 		return Err(Error::ClientCallback(
 			"Encrypted HTTP Slatepack response sender does not match the request recipient"
 				.to_string(),
 		));
 	}
-	if slatepack.get_recipient() != Some(policy.expected_recipient) {
+	if slatepack.recipient.as_ref() != Some(&policy.expected_recipient) {
 		return Err(Error::ClientCallback(
 			"Encrypted HTTP Slatepack response is not addressed to this wallet".to_string(),
 		));
 	}
-	if slatepack.get_content() != policy.expected_content {
+	if slatepack.content != policy.expected_content {
 		return Err(Error::ClientCallback(format!(
 			"Encrypted HTTP Slatepack response has unexpected content purpose {:?}, expected {:?}",
-			slatepack.get_content(),
-			policy.expected_content
+			slatepack.content, policy.expected_content
 		)));
 	}
 	Ok(())
@@ -246,7 +245,7 @@ fn decode_http_slate_response(
 	if let Some(policy) = response_policy {
 		validate_slatepack_response(&slatepack, policy)?;
 	}
-	Ok(slatepack.to_result_slate())
+	Ok(slatepack.slate)
 }
 
 #[derive(Clone)]
@@ -782,7 +781,7 @@ impl SlateSender for HttpDataSender {
 		};
 		let response_policy = encrypted_request_recipient
 			.map(|expected_sender| {
-				Ok::<_, Error>(SlatepackResponsePolicy {
+				Ok::<SlatepackResponsePolicy, Error>(SlatepackResponsePolicy {
 					expected_sender,
 					expected_recipient: slatepack_secret.verifying_key(),
 					expected_content: expected_slatepack_response_content(&request_content)?,

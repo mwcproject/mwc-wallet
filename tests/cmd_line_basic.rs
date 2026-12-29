@@ -202,13 +202,13 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 			let excluded = outputs
 				.iter()
 				.filter(|o| o.output.key_id != oldest.output.key_id)
-				.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
-				.collect::<Vec<_>>()
+				.map(|o| mwc_wallet_util::mwc_util::to_hex(o.commit.as_bytes()))
+				.collect::<Vec<String>>()
 				.join(",");
 			let all = outputs
 				.iter()
-				.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
-				.collect::<Vec<_>>()
+				.map(|o| mwc_wallet_util::mwc_util::to_hex(o.commit.as_bytes()))
+				.collect::<Vec<String>>()
 				.join(",");
 			Ok((excluded, all))
 		},
@@ -1019,11 +1019,11 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 		)?;
 		let api = mwc_wallet_api::Owner::new(0, wallet.clone(), None)?;
 		api.retrieve_outputs(mask.as_ref(), false, true, None)?;
-		let snapshot = || -> Result<_, mwc_wallet_libwallet::Error> {
+		let snapshot = || -> Result<(u32, Vec<mwc_wallet_libwallet::OutputData>, usize, usize), mwc_wallet_libwallet::Error> {
 			wallet_lock!(wallet, w);
 			Ok((
 				w.current_child_index(&w.parent_key_id())?,
-				w.iter()?.collect::<Vec<_>>(),
+				w.iter()?.collect::<Vec<mwc_wallet_libwallet::OutputData>>(),
 				w.tx_log_iter()?.count(),
 				tx_pool.lock().len(),
 			))
@@ -1053,7 +1053,7 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 	// output. The backups contain exactly the Slatepack displayed to the user.
 	for (encrypted, save_file) in [(true, false), (false, false), (true, true), (false, true)] {
 		let slatepack_dir = format!("{}/wallet2/slatepack", test_dir);
-		let before_files: std::collections::HashSet<_> = std::fs::read_dir(&slatepack_dir)
+		let before_files: std::collections::HashSet<std::path::PathBuf> = std::fs::read_dir(&slatepack_dir)
 			.unwrap()
 			.map(|entry| entry.unwrap().path())
 			.collect();
@@ -1083,7 +1083,7 @@ fn command_line_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::E
 			false,
 			|_| {},
 		)?;
-		let new_files: Vec<_> = std::fs::read_dir(&slatepack_dir)
+		let new_files: Vec<std::path::PathBuf> = std::fs::read_dir(&slatepack_dir)
 			.unwrap()
 			.map(|entry| entry.unwrap().path())
 			.filter(|path| !before_files.contains(path))

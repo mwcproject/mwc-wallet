@@ -21,8 +21,7 @@ pub use self::http::HTTPNodeClient;
 use crate::json_rpc;
 use mwc_wallet_libwallet::Error as WalletError;
 use mwc_wallet_util::mwc_api::LocatedTxKernel;
-use mwc_wallet_util::mwc_core::core::TxKernel;
-use mwc_wallet_util::mwc_crates::secp::pedersen;
+use mwc_wallet_util::mwc_core::core::{TxKernel, ValidatedCommitment};
 use mwc_wallet_util::mwc_crates::serde_json;
 
 const KERNEL_NOT_FOUND_ERROR: &str = "API NotFound: kernel value for requested excess";
@@ -48,12 +47,12 @@ pub fn is_kernel_not_found_error(error: &json_rpc::Error, params: &serde_json::V
 /// Validate that a successful kernel lookup answers the exact request before
 /// the response is used to update wallet transaction state.
 pub fn validate_located_kernel_response(
-	excess: &pedersen::Commitment,
+	excess: &ValidatedCommitment,
 	min_height: Option<u64>,
 	max_height: Option<u64>,
 	response: LocatedTxKernel,
 ) -> Result<(TxKernel, u64, u64), WalletError> {
-	if response.tx_kernel.excess != *excess {
+	if response.tx_kernel.excess.as_ref() != Some(excess) {
 		return Err(WalletError::Node(format!(
 			"NodeClient::get_kernel, node returned a different kernel, requested_kernel={:?} returned_kernel={:?}",
 			excess, response.tx_kernel.excess

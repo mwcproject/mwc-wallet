@@ -107,9 +107,7 @@ fn import_pending_transactions_without_submission_records_is_atomic() {
 		}
 		.tx_or_err()
 		.unwrap();
-		for input in tx.inputs_committed().unwrap() {
-			node.push_output(input.unwrap());
-		}
+		node.fund_inputs(tx);
 		// Publication occurred after this backup. The kernel remains pending.
 		crate::owner::post_tx(0, &node, tx, false).unwrap();
 		let api = BtcSwapApi::new_test(
@@ -703,7 +701,7 @@ fn import_deleted_ethereum_trade_uses_selected_backup() {
 
 		let root = storage.path().join(trades::SWAP_DEAL_SAVE_DIR);
 		let active_path = root.join(format!("{}.swap", live.id));
-		let archives: Vec<_> = [
+		let archives: Vec<(std::path::PathBuf, Vec<u8>)> = [
 			trades::SWAP_DEAL_DELETED_DIR,
 			trades::SWAP_DEAL_MKT_DELETED_DIR,
 		]

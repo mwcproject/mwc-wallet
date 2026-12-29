@@ -31,16 +31,7 @@ impl Fixture {
 		swap.posted_lock = None;
 		swap::set_testing_cur_time(swap.started.timestamp());
 		let node = TestNodeClient::new(300_000);
-		for input in swap
-			.lock_slate
-			.slate
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			node.push_output(input.unwrap());
-		}
+		node.fund_inputs(swap.lock_slate.slate.tx_or_err().unwrap());
 		let confirmations = SwapTransactionsConfirmations {
 			mwc_observed: true,
 			secondary_observed: true,
@@ -1120,7 +1111,9 @@ fn refund_preflight_requires_the_negotiated_parent() {
 		.tx_or_err_mut()
 		.unwrap()
 		.body
-		.inputs = mwc_wallet_util::mwc_core::core::Inputs::CommitOnly(vec![foreign_parent.into()]);
+		.inputs = mwc_wallet_util::mwc_core::core::Inputs::CommitOnly(vec![
+			foreign_parent.try_into().unwrap()
+		]);
 	let calls = f.node.state.lock().preflight_calls;
 	assert!(f
 		.swap
@@ -1239,15 +1232,13 @@ fn related_preflight_rechecks_funding_after_a_chain_change_before_publication() 
 			.tx_or_err()
 			.unwrap()
 			.inputs_committed()
-			.unwrap()
 			.next()
-			.unwrap()
 			.unwrap();
 		f.node
 			.state
 			.lock()
 			.preflight_chain_updates
-			.insert(1, (height, Some(input)));
+			.insert(1, (height, Some(*input)));
 		let api = f.api();
 		let mut fsm = api.get_fsm(&f.keychain, &f.swap);
 		let result = fsm.process_with_persist(
@@ -1279,7 +1270,9 @@ fn accepted_offer_rejects_invalid_node_state_before_accepting_slates() {
 		match failure {
 			"input_missing" => f.node.state.lock().outputs.clear(),
 			"outputs" => f.node.push_output(
-				f.swap.refund_slate.slate.tx_or_err().unwrap().outputs()[0].commitment(),
+				f.swap.refund_slate.slate.tx_or_err().unwrap().outputs()[0]
+					.identifier
+					.commit,
 			),
 			_ => f.node.state.lock().preflight_error = Some(failure.into()),
 		}
@@ -1334,7 +1327,7 @@ fn incoming_redeem_rejects_invalid_node_state_before_accepting_signature() {
 					.into_slate_plain(0, true)
 					.unwrap();
 				f.node
-					.push_output(slate.tx_or_err().unwrap().outputs()[0].commitment());
+					.push_output(slate.tx_or_err().unwrap().outputs()[0].identifier.commit);
 			}
 			_ => f.node.state.lock().preflight_error = Some(failure.into()),
 		}
@@ -1372,7 +1365,9 @@ fn incoming_redeem_rejects_invalid_node_state_before_accepting_signature() {
 #[serial]
 fn conflicting_refund_output_prevents_lock_exposure_and_submission() {
 	let mut f = Fixture::new();
-	let conflict = f.swap.refund_slate.slate.tx_or_err().unwrap().outputs()[0].commitment();
+	let conflict = f.swap.refund_slate.slate.tx_or_err().unwrap().outputs()[0]
+		.identifier
+		.commit;
 	f.node.push_output(conflict);
 	let api = f.api();
 	let mut machine = api.get_fsm(&f.keychain, &f.swap);

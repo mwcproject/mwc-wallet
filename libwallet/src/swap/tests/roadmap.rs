@@ -3,6 +3,8 @@
 use super::*;
 use crate::swap::fsm::state::StateEtaInfo;
 
+type TestBtcApi = BtcSwapApi<'static, TestNodeClient, TestBtcNodeClient>;
+
 struct Fixture {
 	secp: Secp256k1,
 	keychain: ExtKeychain,
@@ -27,7 +29,7 @@ impl Fixture {
 		}
 	}
 
-	fn btc_api(&self) -> BtcSwapApi<'static, TestNodeClient, TestBtcNodeClient> {
+	fn btc_api(&self) -> TestBtcApi {
 		let btc_node = Arc::new(Mutex::new(TestBtcNodeClient::new(500_000)));
 		BtcSwapApi::new(
 			0,
@@ -108,9 +110,10 @@ fn seller_btc_funding_preserves_all_lock_addresses() {
 		let mut f = Fixture::new();
 		f.trade.secondary_currency = currency;
 		let api = f.btc_api();
-		let addresses =
-			<_ as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
-				.unwrap();
+		let addresses = <TestBtcApi as SwapApi<ExtKeychain>>::get_secondary_lock_address(
+			&api, &f.trade, &f.secp,
+		)
+		.unwrap();
 		assert_eq!(
 			addresses.len(),
 			if currency == Currency::Bch { 2 } else { 1 }
@@ -154,9 +157,10 @@ fn seller_buyer_lock_address_errors_remain_visible_and_recover() {
 				.name
 				.contains(&Error::SecondaryDataIncomplete.to_string()));
 		} else {
-			let addresses =
-				<_ as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
-					.unwrap();
+			let addresses = <TestBtcApi as SwapApi<ExtKeychain>>::get_secondary_lock_address(
+				&api, &f.trade, &f.secp,
+			)
+			.unwrap();
 			assert!(addresses.iter().all(|address| eta.name.contains(address)));
 			assert!(!eta.name.contains("unable to determine"));
 		}
@@ -192,8 +196,9 @@ fn seller_buyer_lock_address_is_pending_only_before_acceptance() {
 	}
 	f.trade.state = StateId::SellerWaitingForBuyerLock;
 	let eta = active_eta(&fsm, &f.trade, &f.secp);
-	let error = <_ as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
-		.unwrap_err();
+	let error =
+		<TestBtcApi as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
+			.unwrap_err();
 	assert!(eta.name.contains("unable to determine lock address"));
 	assert!(eta.name.contains(&error.to_string()));
 	assert_eq!(eta.end_time, Some(deadline));
@@ -269,9 +274,10 @@ fn seller_lock_confirmations_address_errors_remain_visible_and_recover() {
 				.name
 				.contains(&Error::SecondaryDataIncomplete.to_string()));
 		} else {
-			let addresses =
-				<_ as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
-					.unwrap();
+			let addresses = <TestBtcApi as SwapApi<ExtKeychain>>::get_secondary_lock_address(
+				&api, &f.trade, &f.secp,
+			)
+			.unwrap();
 			assert!(addresses.iter().all(|address| eta.name.contains(address)));
 			assert!(!eta.name.contains("unable to determine"));
 		}
@@ -310,8 +316,9 @@ fn seller_lock_confirmations_address_is_pending_only_before_acceptance() {
 	}
 	f.trade.state = StateId::SellerWaitingForLockConfirmations;
 	let eta = active_eta(&fsm, &f.trade, &f.secp);
-	let error = <_ as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
-		.unwrap_err();
+	let error =
+		<TestBtcApi as SwapApi<ExtKeychain>>::get_secondary_lock_address(&api, &f.trade, &f.secp)
+			.unwrap_err();
 	assert!(eta.name.contains("unable to determine lock address"));
 	assert!(eta.name.contains(&error.to_string()));
 	assert!(!eta

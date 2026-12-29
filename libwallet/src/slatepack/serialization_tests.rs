@@ -45,11 +45,17 @@ fn response() -> (Secp256k1, Slate) {
 			.unwrap()
 			.body
 			.outputs
-			.push(Output::new(OutputFeatures::Plain, commit, proof));
+			.push(Output::new(
+				OutputFeatures::Plain,
+				commit.try_into().unwrap(),
+				proof,
+			));
 	}
-	slate.tx_or_err_mut().unwrap().body.inputs = Inputs::CommitOnly(vec![CommitWrapper::from(
-		secp.commit_value(slate.amount + slate.fee).unwrap(),
-	)]);
+	slate.tx_or_err_mut().unwrap().body.inputs =
+		Inputs::CommitOnly(vec![ValidatedCommitment::try_from(
+			secp.commit_value(slate.amount + slate.fee).unwrap(),
+		)
+		.unwrap()]);
 	let kernel = TxKernel::with_features(KernelFeatures::Plain {
 		fee: FeeFields::try_from(slate.fee).unwrap(),
 	})
@@ -207,6 +213,9 @@ fn invoice_response_requires_outputs_in_both_transport_modes() {
 			assert_eq!(decoded.id, response.id);
 			assert_eq!(decoded.amount, response.amount);
 			assert_eq!(decoded.fee, response.fee);
+			assert!(decoded.tx_or_err().unwrap().body.kernels[0]
+				.excess
+				.is_none());
 			assert_eq!(
 				decoded.tx_or_err().unwrap().body.outputs,
 				response.tx_or_err().unwrap().body.outputs
@@ -253,22 +262,12 @@ fn initial_messages_allow_omitted_empty_sections() {
 	}
 }
 
-// Corrupt one output in an otherwise encodable response. Both transport modes
-// must reject an invalid commitment and an empty proof. Oversized proofs cannot
-// be constructed through RangeProof's public API; the reader tests cover
-// oversized lengths supplied over the wire.
+// Invalid commitments are rejected on construction or decode. An empty proof
+// can still be constructed and must be rejected in both transport modes.
 #[test]
-fn writer_rejects_invalid_output_commitments_and_proof_lengths() {
+fn writer_rejects_empty_output_proofs() {
 	let (secp, slate) = response();
 	for encrypted in [false, true] {
-		let mut invalid = slate.clone();
-		invalid.tx_or_err_mut().unwrap().body.outputs[0]
-			.identifier
-			.commit = Commitment([0; PEDERSEN_COMMITMENT_SIZE]);
-		assert!(
-			matches!(encode(&invalid, SlatePurpose::InvoiceResponse, encrypted, &secp).unwrap_err(),
-			Error::SlatepackEncodeError(ref message) if message.contains("Invalid output commitment"))
-		);
 		let mut invalid = slate.clone();
 		invalid.tx_or_err_mut().unwrap().body.outputs[0].proof = RangeProof::zero();
 		assert!(
@@ -276,6 +275,101 @@ fn writer_rejects_invalid_output_commitments_and_proof_lengths() {
 			Error::SlatepackEncodeError(ref message) if message.contains("range proof length"))
 		);
 	}
+}
+
+#[test]
+fn writer_rejects_signed_kernel_without_excess() {
+	let (secp, mut slate) = response();
+	let signature = slate.participant_data[0].part_sig.unwrap();
+	slate.tx_or_err_mut().unwrap().body.kernels[0].excess_sig = signature;
+	assert!(matches!(
+		encode(&slate, SlatePurpose::InvoiceResponse, false, &secp),
+		Err(Error::SlatepackEncodeError(_))
+	));
+}
+
+#[test]
+fn reader_rejects_invalid_input_commitments_in_both_encodings() {
+	let (secp, slate) = response();
+	let (_, recipient) = keys();
+	for with_features in [false, true] {
+		let mut payload = Vec::new();
+		let mut writer = BitWriter::endian(&mut payload, BigEndian);
+		writer
+			.write(3, SlatePurpose::InvoiceResponse.to_int())
+			.unwrap();
+		// Stop before the input section, then provide a malformed commitment.
+		Slatepack::write_slate_data(
+			0,
+			&slate,
+			true,
+			true,
+			true,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			&mut writer,
+			&secp,
+		)
+		.unwrap();
+		writer.write(1, u8::from(with_features)).unwrap();
+		if with_features {
+			writer.write(1, OutputFeatures::Plain as u8).unwrap();
+		}
+		writer.write_bytes(&[0; PEDERSEN_COMMITMENT_SIZE]).unwrap();
+		writer.byte_align().unwrap();
+		let error = Slatepack::from_binary(0, &envelope(payload, false), false, &recipient, &secp)
+			.unwrap_err();
+		assert!(
+			matches!(error, Error::SlatepackDecodeError(ref message) if message == "Invalid input commitment"),
+			"{error}"
+		);
+	}
+}
+
+#[test]
+fn reader_reports_invalid_kernel_excess() {
+	let (secp, slate) = response();
+	let (_, recipient) = keys();
+	let mut payload = Vec::new();
+	let mut writer = BitWriter::endian(&mut payload, BigEndian);
+	writer
+		.write(3, SlatePurpose::SendResponse.to_int())
+		.unwrap();
+	// Write a normal response through the outputs, then start the kernel.
+	Slatepack::write_slate_data(
+		0,
+		&slate,
+		false,
+		false,
+		true,
+		false,
+		true,
+		false,
+		false,
+		false,
+		false,
+		false,
+		&mut writer,
+		&secp,
+	)
+	.unwrap();
+	Slatepack::write_u64(slate.fee, true, &mut writer).unwrap();
+	// All-zero excess is reserved for unsigned kernels.
+	writer
+		.write_bytes(&[0xff; PEDERSEN_COMMITMENT_SIZE])
+		.unwrap();
+	writer.byte_align().unwrap();
+	let error =
+		Slatepack::from_binary(0, &envelope(payload, false), false, &recipient, &secp).unwrap_err();
+	assert!(
+		matches!(error, Error::SlatepackDecodeError(ref message) if message == "Invalid kernel excess"),
+		"{error}"
+	);
 }
 
 // Construct malformed output sections directly, bypassing the writer's guards.
@@ -319,7 +413,7 @@ fn reader_rejects_invalid_or_truncated_outputs() {
 			}
 			1 | 2 => {
 				// Case 1 declares an empty proof; case 2 exceeds the destination buffer.
-				writer.write_bytes(&output.identifier.commit.0).unwrap();
+				writer.write_bytes(&output.commitment().0).unwrap();
 				let length = if case == 1 {
 					0
 				} else {
@@ -335,13 +429,11 @@ fn reader_rejects_invalid_or_truncated_outputs() {
 			}
 			3 => {
 				// Only 10 of the required 33 commitment bytes are present: expect EOF.
-				writer
-					.write_bytes(&output.identifier.commit.0[..10])
-					.unwrap();
+				writer.write_bytes(&output.commitment().0[..10]).unwrap();
 				None
 			}
 			4 | 5 => {
-				writer.write_bytes(&output.identifier.commit.0).unwrap();
+				writer.write_bytes(&output.commitment().0).unwrap();
 				writer
 					.write(10, u32::try_from(output.proof.len().unwrap()).unwrap())
 					.unwrap();

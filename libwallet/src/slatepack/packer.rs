@@ -129,27 +129,6 @@ impl Slatepacker {
 			slate,
 		})
 	}
-
-	/// Get Transaction ID related into form this slatepack
-	pub fn get_content(&self) -> SlatePurpose {
-		self.content.clone()
-	}
-
-	/// Get Sender info. It is needed to send the response back
-	pub fn get_sender(&self) -> Option<ed25519_dalek::VerifyingKey> {
-		self.sender.clone()
-	}
-
-	/// Get Sender info. It is needed to send the response back
-	pub fn get_recipient(&self) -> Option<ed25519_dalek::VerifyingKey> {
-		self.recipient.clone()
-	}
-
-	/// Convert this slate back to the resulting slate. Since the slate pack contain only the change set,
-	/// to recover the data it is required original slate to merge with.
-	pub fn to_result_slate(self) -> Slate {
-		self.slate
-	}
 }
 
 #[cfg(test)]
@@ -270,6 +249,7 @@ fn slatepack_io_test_impl() {
 		fixture_commit,
 	)
 	.unwrap();
+	let validated_commit = fixture_commit.try_into().unwrap();
 	let kernel_blind =
 		BlindingFactor::from_secret_key(SecretKey::from_slice(&proof_secp, &bytes_32_2).unwrap());
 	let kernel_secret = kernel_blind.secret_key(&proof_secp).unwrap();
@@ -278,7 +258,12 @@ fn slatepack_io_test_impl() {
 		fee: FeeFields::new(321).unwrap(),
 	})
 	.unwrap();
-	fixture_kernel.excess = Commitment::from_pubkey(&proof_secp, &kernel_pubkey).unwrap();
+	fixture_kernel.excess = Some(
+		Commitment::from_pubkey(&proof_secp, &kernel_pubkey)
+			.unwrap()
+			.try_into()
+			.unwrap(),
+	);
 	let kernel_msg = fixture_kernel.msg_to_sign(0).unwrap();
 	fixture_kernel.excess_sig =
 		aggsig::sign_with_blinding(&proof_secp, &kernel_msg, &kernel_blind, &kernel_pubkey)
@@ -297,11 +282,11 @@ fn slatepack_io_test_impl() {
 		Some(
 			Transaction::empty()
 				.with_offset(BlindingFactor::from_slice(&bytes_32).unwrap())
-				.with_commit_input(0, fixture_commit)
+				.with_commit_input(0, validated_commit)
 				.unwrap()
 				.with_output(
 					0,
-					Output::new(OutputFeatures::Plain, fixture_commit, fixture_proof),
+					Output::new(OutputFeatures::Plain, validated_commit, fixture_proof),
 				)
 				.unwrap()
 				.with_kernel(0, fixture_kernel)
@@ -352,7 +337,7 @@ fn slatepack_io_test_impl() {
 
 	// updating kernel excess
 	slate_enc.tx_or_err_mut().unwrap().body.kernels[0].excess =
-		slate_enc.calc_excess(&secp).unwrap();
+		Some(slate_enc.calc_excess(&secp).unwrap());
 
 	let slate_enc_str = format!("{:?}", slate_enc);
 	// Exercise the early size budget against the real encrypted serializer.
@@ -368,7 +353,7 @@ fn slatepack_io_test_impl() {
 		}
 		let body = &mut large.tx_or_err_mut().unwrap().body;
 		body.inputs = mwc_wallet_util::mwc_core::core::Inputs::FeaturesAndCommit(vec![
-			mwc_wallet_util::mwc_core::core::Input::new(OutputFeatures::Coinbase, fixture_commit);
+			mwc_wallet_util::mwc_core::core::Input::new(OutputFeatures::Coinbase, validated_commit);
 			inputs
 		]);
 		body.outputs = vec![body.outputs[0].clone(); outputs];
@@ -424,7 +409,7 @@ fn slatepack_io_test_impl() {
 	let slatepack =
 		Slatepacker::decrypt_slatepack(0, slatepack_string_encrypted.as_bytes(), &dalek_sk, &secp)
 			.unwrap();
-	let res_slate = slatepack.to_result_slate();
+	let res_slate = slatepack.slate;
 	let slate2_str = format!("{:?}", res_slate);
 	println!("res_slate = {:?}", slate2_str);
 
@@ -434,7 +419,7 @@ fn slatepack_io_test_impl() {
 	let slatepack =
 		Slatepacker::decrypt_slatepack(0, slatepack_string_encrypted.as_bytes(), &dalek_sk2, &secp)
 			.unwrap();
-	let res_slate = slatepack.to_result_slate();
+	let res_slate = slatepack.slate;
 	let slate2_str = format!("{:?}", res_slate);
 	println!("res_slate2 = {:?}", slate2_str);
 
@@ -448,7 +433,7 @@ fn slatepack_io_test_impl() {
 		&secp,
 	)
 	.unwrap();
-	let res_slate = slatepack.to_result_slate();
+	let res_slate = slatepack.slate;
 	let slate3_str = format!("{:?}", res_slate);
 	println!("slate3_str = {:?}", slate3_str);
 

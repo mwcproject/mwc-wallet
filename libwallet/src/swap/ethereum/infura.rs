@@ -3285,7 +3285,7 @@ mod tests {
 					json!("pending")
 				]
 			);
-			let broadcasts: Vec<_> = requests
+			let broadcasts: Vec<&(String, Vec<RpcValue>)> = requests
 				.iter()
 				.filter(|(method, _)| method == "eth_sendRawTransaction")
 				.collect();
@@ -4079,7 +4079,7 @@ mod tests {
 	fn web3_errors_retain_the_operation_and_source() {
 		let result = run_async("test worker", async {
 			web3_call("test RPC", async {
-				Err::<(), _>(mwc_web3::Error::InvalidResponse(
+				Err::<(), mwc_web3::Error>(mwc_web3::Error::InvalidResponse(
 					"specific transport cause".to_string(),
 				))
 			})
@@ -4102,7 +4102,7 @@ mod tests {
 			(1, "owned worker failure"),
 			(2, "non-string panic payload"),
 		] {
-			let result = run_async::<(), _>("test worker panic", async move {
+			let result: Result<(), Error> = run_async("test worker panic", async move {
 				match kind {
 					0 => panic!("specific worker failure"),
 					1 => std::panic::panic_any("owned worker failure".to_string()),

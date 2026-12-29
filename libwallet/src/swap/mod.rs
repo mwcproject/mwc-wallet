@@ -141,15 +141,17 @@ mod tests {
 	use crate::{
 		NodeClient, NodeOutputDetails, SecondaryFeeUnits, Slate, SlateVersion, VersionedSlate,
 	};
+	use bitcoin_lib::blockdata::script::{Error as ScriptError, Instruction};
 	use bitcoin_lib::secp256k1::ContextFlag;
 	use bitcoin_lib::{Address, AddressType, Transaction as BitcoinTransaction, TxOut};
 	use mwc_wallet_util::mwc_api;
 	use mwc_wallet_util::mwc_bitcoin as bitcoin_lib;
 	use mwc_wallet_util::mwc_core::consensus;
-	use mwc_wallet_util::mwc_core::core::transaction::Weighting;
-	use mwc_wallet_util::mwc_core::core::Committed;
+	use mwc_wallet_util::mwc_core::core::transaction::{Error as TransactionError, Weighting};
 	use mwc_wallet_util::mwc_core::core::OutputFeatures;
-	use mwc_wallet_util::mwc_core::core::{Inputs, KernelFeatures, Transaction, TxKernel};
+	use mwc_wallet_util::mwc_core::core::{
+		Committed, Inputs, KernelFeatures, Transaction, TxKernel, ValidatedCommitment,
+	};
 	use mwc_wallet_util::mwc_core::global;
 	use mwc_wallet_util::mwc_core::global::ChainTypes;
 	use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
@@ -327,12 +329,12 @@ mod tests {
 		pub preflight_calls: usize,
 		pub preflight_error: Option<String>,
 		// Apply a chain-height change and optional spend before a numbered check.
-		pub preflight_chain_updates: HashMap<usize, (u64, Option<Commitment>)>,
+		pub preflight_chain_updates: HashMap<usize, (u64, Option<ValidatedCommitment>)>,
 		// A test can cap lookups so a regressed FSM cycle fails instead of hanging.
 		pub kernel_lookups: usize,
 		pub kernel_lookup_limit: Option<usize>,
-		pub outputs: HashMap<Commitment, u64>,
-		pub kernels: HashMap<Commitment, (TxKernel, u64)>,
+		pub outputs: HashMap<ValidatedCommitment, u64>,
+		pub kernels: HashMap<ValidatedCommitment, (TxKernel, u64)>,
 	}
 
 	#[derive(Debug, Clone)]
@@ -361,24 +363,29 @@ mod tests {
 			}
 		}
 
-		pub fn push_output(&self, commit: Commitment) {
+		pub fn push_output(&self, commit: ValidatedCommitment) {
 			let mut state = self.state.lock();
 			let height = state.height;
 			state.outputs.insert(commit, height);
 		}
 
+		fn fund_inputs(&self, tx: &Transaction) {
+			for input in tx.inputs_committed() {
+				self.push_output(*input);
+			}
+		}
+
 		fn add_seller_inputs(&self, secp: &Secp256k1, keychain: &ExtKeychain, context: &Context) {
 			for input in &context.unwrap_seller().unwrap().inputs {
-				self.push_output(
-					keychain
-						.commit(
-							secp,
-							input.amount,
-							&input.key_id,
-							SwitchCommitmentType::Regular,
-						)
-						.unwrap(),
-				);
+				let commit = keychain
+					.commit(
+						secp,
+						input.amount,
+						&input.key_id,
+						SwitchCommitmentType::Regular,
+					)
+					.unwrap();
+				self.push_output(ValidatedCommitment::new(secp, commit).unwrap());
 			}
 		}
 
@@ -389,18 +396,17 @@ mod tests {
 
 			let pending = mem::replace(&mut state.pending, Vec::new());
 			for tx in pending {
-				for input in tx.inputs_committed().expect("test transaction inputs") {
-					let input = input.expect("test input commitment");
-					state.outputs.remove(&input);
+				for input in tx.inputs_committed() {
+					state.outputs.remove(input);
 				}
-				for output in tx.outputs_committed().expect("test transaction outputs") {
-					let output = output.expect("test output commitment");
-					state.outputs.insert(output, height);
+				for output in tx.outputs_committed() {
+					state.outputs.insert(*output, height);
 				}
 				for kernel in tx.body.kernels {
-					state
-						.kernels
-						.insert(kernel.excess.clone(), (kernel, height));
+					state.kernels.insert(
+						*kernel.validated_excess().expect("mined kernel excess"),
+						(kernel, height),
+					);
 				}
 			}
 		}
@@ -539,7 +545,7 @@ mod tests {
 				.pending
 				.iter()
 				.map(|tx| PreflightTransaction::from_transaction(0, tx, true))
-				.collect::<Result<Vec<_>, _>>()?;
+				.collect::<Result<Vec<PreflightTransaction>, TransactionError>>()?;
 			let mut dependencies = PreflightDependencies::default();
 			for (request, result) in request.transactions.iter().zip(&mut response.transactions) {
 				let tx = request
@@ -556,7 +562,7 @@ mod tests {
 				for input in &request.inputs {
 					if !available
 						.iter()
-						.any(|output| output.commitment() == input.commitment)
+						.any(|output| output.commit == input.commitment)
 						&& !state.outputs.contains_key(&input.commitment)
 						&& !pending
 							.iter()
@@ -598,57 +604,30 @@ mod tests {
 				.map_err(|e| crate::Error::Node(format!("Node failure, {}", e)))?;
 
 			let mut state = self.state.lock();
-			for input in tx
-				.inputs_committed()
-				.map_err(|e| crate::Error::Node(e.to_string()))?
-			{
-				let input = input.map_err(|e| crate::Error::Node(e.to_string()))?;
-				// Output not unspent
-				if !state.outputs.contains_key(&input) {
+			for input in tx.inputs_committed() {
+				if !state.outputs.contains_key(input)
+					|| state
+						.pending
+						.iter()
+						.any(|pending| pending.inputs_committed().any(|i| i == input))
+				{
 					return Err(crate::Error::Node("Node failure".to_string()));
-				}
-
-				// Double spend attempt
-				for tx_pending in state.pending.iter() {
-					for in_pending in tx_pending
-						.inputs_committed()
-						.map_err(|e| crate::Error::Node(e.to_string()))?
-					{
-						let in_pending =
-							in_pending.map_err(|e| crate::Error::Node(e.to_string()))?;
-						if in_pending == input {
-							return Err(crate::Error::Node("Node failure".to_string()));
-						}
-					}
 				}
 			}
-			// Check for duplicate output
-			for output in tx
-				.outputs_committed()
-				.map_err(|e| crate::Error::Node(e.to_string()))?
-			{
-				let output = output.map_err(|e| crate::Error::Node(e.to_string()))?;
-				if state.outputs.contains_key(&output) {
+			for commit in tx.outputs_committed() {
+				if state.outputs.contains_key(commit)
+					|| state
+						.pending
+						.iter()
+						.any(|pending| pending.outputs_committed().any(|o| o == commit))
+				{
 					return Err(crate::Error::Node("Node failure".to_string()));
-				}
-
-				for tx_pending in state.pending.iter() {
-					for out_pending in tx_pending
-						.outputs_committed()
-						.map_err(|e| crate::Error::Node(e.to_string()))?
-					{
-						let out_pending =
-							out_pending.map_err(|e| crate::Error::Node(e.to_string()))?;
-						if out_pending == output {
-							return Err(crate::Error::Node("Node failure".to_string()));
-						}
-					}
 				}
 			}
 			// Check for duplicate kernel
 			for kernel in tx.kernels() {
 				// Duplicate kernel
-				if state.kernels.contains_key(&kernel.excess) {
+				if state.kernels.contains_key(kernel.validated_excess()?) {
 					return Err(crate::Error::Node("Node failure".to_string()));
 				}
 
@@ -672,16 +651,15 @@ mod tests {
 		}
 		fn get_outputs_from_node(
 			&self,
-			wallet_outputs: &Vec<Commitment>,
-		) -> Result<HashMap<Commitment, NodeOutputDetails>, crate::Error> {
+			wallet_outputs: &[Commitment],
+		) -> Result<HashMap<ValidatedCommitment, NodeOutputDetails>, crate::Error> {
 			let mut map = HashMap::new();
 			let state = self.state.lock();
 			for output in wallet_outputs {
-				if let Some(height) = state.outputs.get(&output) {
+				if let Some((commit, height)) = state.outputs.get_key_value(output) {
 					map.insert(
-						*output,
+						*commit,
 						NodeOutputDetails {
-							commit: to_hex(&output.0),
 							height: *height,
 							mmr_index: 0,
 						},
@@ -695,12 +673,19 @@ mod tests {
 			_start_height: u64,
 			_end_height: Option<u64>,
 			_max_outputs: u64,
-		) -> Result<(u64, u64, Vec<(Commitment, RangeProof, bool, u64, u64)>), crate::Error> {
+		) -> Result<
+			(
+				u64,
+				u64,
+				Vec<(ValidatedCommitment, RangeProof, bool, u64, u64)>,
+			),
+			crate::Error,
+		> {
 			unimplemented!()
 		}
 		fn get_kernel(
 			&self,
-			excess: &Commitment,
+			excess: &ValidatedCommitment,
 			_min_height: Option<u64>,
 			max_height: Option<u64>,
 		) -> Result<Option<(TxKernel, u64, u64)>, crate::Error> {
@@ -746,24 +731,21 @@ mod tests {
 		);
 
 		// The buyer has a complete lock body but only a placeholder kernel.
-		assert_eq!(
-			buyer.lock_slate.slate.tx_or_err().unwrap().kernels()[0].excess.0,
-			[0; 33]
-		);
+		assert!(buyer.lock_slate.slate.tx_or_err().unwrap().kernels()[0]
+			.excess
+			.is_none());
 		let multisig = buyer.multisig.commit(&secp).unwrap();
 		let change = buyer
 			.lock_slate
 			.slate
 			.tx_or_err()
 			.unwrap()
-			.outputs()
-			.iter()
-			.map(|output| output.commitment())
-			.find(|commit| *commit != multisig)
+			.outputs_committed()
+			.find(|&commit| commit != &multisig)
 			.unwrap();
 		// Model a seller publishing its change in a different transaction,
 		// without creating the multisig lock output.
-		nc.push_output(change);
+		nc.push_output(*change);
 		let confirmations = api.request_tx_confirmations(&secp, &kc, &buyer).unwrap();
 		assert_eq!(confirmations.mwc_lock_conf, None);
 		let mut fsm = api.get_fsm(&kc, &buyer);
@@ -777,9 +759,7 @@ mod tests {
 		// the buyer's unfinished slate and allow secondary funding to proceed.
 		nc.clean();
 		let lock_tx = seller.lock_slate.slate.tx_or_err().unwrap();
-		for input in lock_tx.inputs_committed().unwrap() {
-			nc.push_output(input.unwrap());
-		}
+		nc.fund_inputs(lock_tx);
 		crate::owner::post_tx(0, &nc, lock_tx, false).unwrap();
 		nc.mine_block();
 		let confirmations = api.request_tx_confirmations(&secp, &kc, &buyer).unwrap();
@@ -863,17 +843,8 @@ mod tests {
 		// Seed spendable inputs so normal offer validation can succeed, then mine
 		// only the unrelated transaction. The swap's multisig output is absent.
 		let nc = TestNodeClient::new(300_000);
-		for input in offered_lock
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			nc.push_output(input.unwrap());
-		}
-		for input in unrelated_tx.inputs_committed().unwrap() {
-			nc.push_output(input.unwrap());
-		}
+		nc.fund_inputs(offered_lock.tx_or_err().unwrap());
+		nc.fund_inputs(&unrelated_tx);
 		crate::owner::post_tx(0, &nc, &unrelated_tx, false).unwrap();
 		nc.mine_block();
 
@@ -897,13 +868,12 @@ mod tests {
 				slate.tx_or_err().unwrap().kernels()[0].excess,
 				unrelated_excess
 			);
-			assert_ne!(slate.calc_excess(&secp).unwrap(), unrelated_excess);
+			assert_ne!(slate.calc_excess(&secp).unwrap(), unrelated_excess.unwrap());
 		}
-		assert!(
-			!nc.get_state()
-				.outputs
-				.contains_key(&buyer.multisig.commit(&secp).unwrap())
-		);
+		assert!(!nc
+			.get_state()
+			.outputs
+			.contains_key(&buyer.multisig.commit(&secp).unwrap()));
 		// Model a buyer that has sent its acceptance and completed the backup step.
 		// This lets the state machine evaluate funding instead of retrying delivery.
 		buyer.posted_msg1 = Some(swap::get_cur_time());
@@ -968,10 +938,22 @@ mod tests {
 		assert_eq!(confirmations.mwc_refund_conf, Some(1));
 	}
 
-	// Exercise the buyer's lock and refund derivation paths independently. A
-	// nonzero stored excess must not hide an unsupported compact slate or an
-	// invalid output commitment. An unfinished body with no outputs should instead
-	// report no confirmation, allowing polling to continue during construction.
+	// Use valid individual commitments that yield a zero aggregate excess.
+	fn cancel_slate_excess(secp: &Secp256k1, slate: &mut Slate) {
+		let body = &mut slate.tx_or_err_mut().unwrap().body;
+		let output = &mut body.outputs[0];
+		let commit = secp
+			.commit_sum(
+				vec![output.commitment()],
+				vec![body.kernels[0].excess().unwrap()],
+			)
+			.unwrap();
+		output.identifier.commit = commit.try_into().unwrap();
+		assert!(slate.calc_excess(secp).is_err());
+	}
+
+	// A stored excess must not hide an unsupported compact slate or a failure
+	// to derive the excess from the lock or refund body.
 	#[test]
 	#[serial]
 	fn btc_slate_confirmation_rejects_invalid_derivation() {
@@ -998,7 +980,7 @@ mod tests {
 				&mut invalid.lock_slate.slate
 			};
 			slate.tx_or_err_mut().unwrap().body.kernels[0].excess =
-				slate.calc_excess(&secp).unwrap();
+				Some(slate.calc_excess(&secp).unwrap());
 			// Start with the correct nonzero excess, then mark the slate compact.
 			// Polling must reject it: compact derivation uses participant keys and
 			// cannot establish that this transaction body is the one confirmed.
@@ -1008,19 +990,15 @@ mod tests {
 				Err(Error::InvalidMessageData(message)) if message.contains("non-compact slate")
 			));
 
-			// Restore the supported format but make one output commitment invalid.
-			// Expect the derivation error to propagate, without using the stored
-			// excess as a fallback or treating the error as an absent transaction.
+			// Restore the supported format and check that the derivation error
+			// propagates despite the stored excess.
 			let slate = if refund {
 				&mut invalid.refund_slate.slate
 			} else {
 				&mut invalid.lock_slate.slate
 			};
 			slate.compact_slate = false;
-			slate.tx_or_err_mut().unwrap().body.outputs[0]
-				.identifier
-				.commit
-				.0 = [0; 33];
+			cancel_slate_excess(&secp, slate);
 			assert!(matches!(
 				api.request_tx_confirmations(&secp, &kc, &invalid),
 				Err(Error::LibWallet(_))
@@ -1321,16 +1299,7 @@ mod tests {
 
 		// Add inputs to utxo set
 		nc.mine_blocks(2);
-		for input in swap_sell
-			.lock_slate
-			.slate
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			nc.push_output(input.unwrap());
-		}
+		nc.fund_inputs(swap_sell.lock_slate.slate.tx_or_err().unwrap());
 
 		let kc_buy = keychain(&secp, 2);
 		let ctx_buy = context_buy(&secp, &kc_buy);
@@ -2291,11 +2260,11 @@ mod tests {
 				tx.input
 					.iter()
 					.map(|input| input.previous_output)
-					.collect::<Vec<_>>(),
+					.collect::<Vec<bitcoin_lib::OutPoint>>(),
 				inputs
 					.iter()
 					.map(|input| input.out_point)
-					.collect::<Vec<_>>()
+					.collect::<Vec<bitcoin_lib::OutPoint>>()
 			);
 		}
 	}
@@ -2327,7 +2296,7 @@ mod tests {
 			}
 			let mut outputs = self.inner.unspent(context_id, currency, address)?;
 			let state = self.inner.get_state();
-			let spent: std::collections::HashSet<_> = state
+			let spent: std::collections::HashSet<bitcoin_lib::OutPoint> = state
 				.txs
 				.values()
 				.chain(state.pending.values())
@@ -2736,12 +2705,12 @@ mod tests {
 				.input
 				.iter()
 				.map(|input| input.previous_output)
-				.collect::<Vec<_>>(),
+				.collect::<Vec<bitcoin_lib::OutPoint>>(),
 			prepared
 				.inputs
 				.iter()
 				.map(|input| input.out_point)
-				.collect::<Vec<_>>()
+				.collect::<Vec<bitcoin_lib::OutPoint>>()
 		);
 		assert_eq!(replacement.lock_time, first.lock_time);
 		assert_eq!(
@@ -2926,14 +2895,14 @@ mod tests {
 	}
 
 	fn verify_refund_signatures(secp: &Secp256k1, swap: &Swap, transaction: &BitcoinTransaction) {
-		use bitcoin_lib::blockdata::{opcodes, script::Instruction};
+		use bitcoin_lib::blockdata::opcodes;
 		use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Message as SecpMessage};
 		let refund_key = swap.secondary_data.unwrap_btc().unwrap().refund.unwrap();
 		for (index, input) in transaction.input.iter().enumerate() {
 			let instructions = input
 				.script_sig
 				.instructions_minimal()
-				.collect::<Result<Vec<_>, _>>()
+				.collect::<Result<Vec<Instruction>, ScriptError>>()
 				.unwrap();
 			let signature = match instructions[0] {
 				Instruction::PushBytes(bytes) => bytes,
@@ -2980,7 +2949,7 @@ mod tests {
 		changed.input[input]
 			.script_sig
 			.instructions_minimal()
-			.collect::<Result<Vec<_>, _>>()
+			.collect::<Result<Vec<Instruction>, ScriptError>>()
 			.unwrap();
 		assert_ne!(transaction.txid().unwrap(), changed.txid().unwrap());
 		changed
@@ -3667,12 +3636,12 @@ mod tests {
 				.input
 				.iter()
 				.map(|i| i.previous_output)
-				.collect::<Vec<_>>(),
+				.collect::<Vec<bitcoin_lib::OutPoint>>(),
 			first_tx
 				.input
 				.iter()
 				.map(|i| i.previous_output)
-				.collect::<Vec<_>>()
+				.collect::<Vec<bitcoin_lib::OutPoint>>()
 		);
 		assert_eq!(replacement_tx.lock_time, first_tx.lock_time);
 		assert_eq!(
@@ -4355,16 +4324,7 @@ mod tests {
 		accept_offer.marketplace_winner_lease_expires_at = Some(expires_at);
 
 		let nc = TestNodeClient::new(300_000);
-		for input in swap
-			.lock_slate
-			.slate
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			nc.push_output(input.unwrap());
-		}
+		nc.fund_inputs(swap.lock_slate.slate.tx_or_err().unwrap());
 
 		SellApi::accepted_offer(
 			0,
@@ -4889,17 +4849,7 @@ mod tests {
 
 		// Add inputs to utxo set
 		nc.mine_blocks(2);
-		for input in seller
-			.swap
-			.lock_slate
-			.slate
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			nc.push_output(input.unwrap());
-		}
+		nc.fund_inputs(seller.swap.lock_slate.slate.tx_or_err().unwrap());
 
 		{
 			// Should be good now...
@@ -7770,7 +7720,7 @@ mod tests {
 				nc.set_state(&nc_state_ready);
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7778,7 +7728,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7793,7 +7744,7 @@ mod tests {
 				nc.mine_block();
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7801,7 +7752,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7814,7 +7766,7 @@ mod tests {
 				nc.set_state(&nc_state_ready);
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7822,7 +7774,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7839,7 +7792,7 @@ mod tests {
 				nc.mine_block();
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7847,7 +7800,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7859,7 +7813,7 @@ mod tests {
 				nc.set_state(&nc_state_ready);
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7867,7 +7821,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7884,7 +7839,7 @@ mod tests {
 				nc.mine_block();
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7892,7 +7847,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7905,7 +7861,7 @@ mod tests {
 				nc.set_state(&nc_state_ready);
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7913,7 +7869,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7927,7 +7884,7 @@ mod tests {
 				nc.mine_block();
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7935,7 +7892,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7948,7 +7906,7 @@ mod tests {
 				nc.set_state(&nc_state_ready);
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7956,7 +7914,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -7969,7 +7928,7 @@ mod tests {
 				nc.mine_block();
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -7977,7 +7936,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -8146,7 +8106,7 @@ mod tests {
 				// Checking if redeem timeout works
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -8154,7 +8114,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -8174,7 +8135,7 @@ mod tests {
 
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -8182,7 +8143,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -8201,7 +8163,7 @@ mod tests {
 				nc.mine_blocks(1);
 				assert_eq!(
 					nc.get_kernel(
-						&seller
+						seller
 							.swap
 							.refund_slate
 							.slate
@@ -8209,7 +8171,8 @@ mod tests {
 							.unwrap()
 							.body
 							.kernels[0]
-							.excess,
+							.validated_excess()
+							.unwrap(),
 						None,
 						None
 					)
@@ -9119,16 +9082,7 @@ mod tests {
 			.unwrap();
 
 		nc.mine_blocks(2);
-		for input in swap_sell
-			.lock_slate
-			.slate
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			nc.push_output(input.unwrap());
-		}
+		nc.fund_inputs(swap_sell.lock_slate.slate.tx_or_err().unwrap());
 
 		let kc_buy = keychain(&secp, 2);
 		let ctx_buy = context_buy(&secp, &kc_buy);
@@ -9817,24 +9771,20 @@ mod tests {
 				&builder,
 			)
 			.unwrap();
-			for input in unrelated.inputs_committed().unwrap() {
-				nc.push_output(input.unwrap());
-			}
+			nc.fund_inputs(&unrelated);
 			crate::owner::post_tx(0, &nc, &unrelated, false).unwrap();
 			nc.mine_block();
 			let supplied_excess = if forge_excess {
 				unrelated.kernels()[0].excess
 			} else {
-				Commitment([0; 33])
+				None
 			};
 			lock.tx_or_err_mut().unwrap().body.kernels[0].excess = supplied_excess;
 			refund.tx_or_err_mut().unwrap().body.kernels[0].excess = supplied_excess;
 			offer.lock_slate = VersionedSlate::into_version_plain(0, &lock, SlateVersion::V3).unwrap();
 			offer.refund_slate =
 				VersionedSlate::into_version_plain(0, &refund, SlateVersion::V3).unwrap();
-			for input in lock.tx_or_err().unwrap().inputs_committed().unwrap() {
-				nc.push_output(input.unwrap());
-			}
+			nc.fund_inputs(lock.tx_or_err().unwrap());
 
 			// Run the real offer validation and signing, without a live gas-balance RPC.
 			let validated = BuyApi::validate_offer_static(
@@ -9850,8 +9800,11 @@ mod tests {
 			)
 			.unwrap();
 			for slate in [&buyer.lock_slate.slate, &buyer.refund_slate.slate] {
-				assert_eq!(slate.tx_or_err().unwrap().kernels()[0].excess, supplied_excess);
-				assert_ne!(slate.calc_excess(&secp).unwrap(), supplied_excess);
+				assert_eq!(
+					slate.tx_or_err().unwrap().kernels()[0].excess,
+					supplied_excess
+				);
+				assert_ne!(Some(slate.calc_excess(&secp).unwrap()), supplied_excess);
 			}
 			buyer.posted_msg1 = Some(swap::get_cur_time());
 			buyer.state = StateId::BuyerWaitingForSellerToLock;
@@ -9864,12 +9817,10 @@ mod tests {
 				.slate
 				.tx_or_err()
 				.unwrap()
-				.outputs()
-				.iter()
-				.map(|output| output.commitment())
-				.find(|commit| *commit != multisig)
+				.outputs_committed()
+				.find(|&commit| commit != &multisig)
 				.unwrap();
-			nc.push_output(change);
+			nc.push_output(*change);
 			assert!(!nc.get_state().outputs.contains_key(&multisig));
 			let confirmations = api.request_tx_confirmations(&secp, &kc, &buyer).unwrap();
 			assert_eq!(confirmations.mwc_lock_conf, None);
@@ -9884,9 +9835,7 @@ mod tests {
 			// Real lock and refund kernels must be detected despite the stored excess.
 			nc.clean();
 			let lock_tx = seller.lock_slate.slate.tx_or_err().unwrap();
-			for input in lock_tx.inputs_committed().unwrap() {
-				nc.push_output(input.unwrap());
-			}
+			nc.fund_inputs(lock_tx);
 			crate::owner::post_tx(0, &nc, lock_tx, false).unwrap();
 			nc.mine_block();
 			let confirmations = api.request_tx_confirmations(&secp, &kc, &buyer).unwrap();
@@ -9958,7 +9907,7 @@ mod tests {
 				&mut invalid.lock_slate.slate
 			};
 			slate.tx_or_err_mut().unwrap().body.kernels[0].excess =
-				slate.calc_excess(&secp).unwrap();
+				Some(slate.calc_excess(&secp).unwrap());
 			// A nonzero excess cannot bypass body derivation or compact-slate rejection.
 			slate.compact_slate = true;
 			assert!(matches!(
@@ -9972,10 +9921,7 @@ mod tests {
 				&mut invalid.lock_slate.slate
 			};
 			slate.compact_slate = false;
-			slate.tx_or_err_mut().unwrap().body.outputs[0]
-				.identifier
-				.commit
-				.0 = [0; 33];
+			cancel_slate_excess(&secp, slate);
 			assert!(matches!(
 				api.request_tx_confirmations(&secp, &kc, &invalid),
 				Err(Error::LibWallet(_))
@@ -12215,9 +12161,7 @@ mod tests {
 				swap::set_testing_cur_time(seller.get_time_locking().unwrap());
 				let nc = TestNodeClient::new(seller.lock_slate.slate.height);
 				let lock_tx = seller.lock_slate.slate.tx_or_err().unwrap();
-				for input in lock_tx.inputs_committed().unwrap() {
-					nc.push_output(input.unwrap());
-				}
+				nc.fund_inputs(lock_tx);
 				crate::owner::post_tx(0, &nc, lock_tx, false).unwrap();
 				nc.mine_block();
 				let eth_node = TestEthNodeClient::new(25_000_000);

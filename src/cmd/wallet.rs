@@ -20,12 +20,20 @@ use mwc_wallet_impls::{DefaultLCProvider, HTTPNodeClient};
 use mwc_wallet_libwallet::WalletInst;
 use mwc_wallet_libwallet::types::bounded_escape_for_display;
 use mwc_wallet_util::mwc_crates::clap::ArgMatches;
+use mwc_wallet_util::mwc_keychain::ExtKeychain;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 pub(crate) const MIN_COMPAT_NODE_VERSION: &str = "6.0.0";
 const MAX_COMMAND_ERROR_BYTES: usize = 4_096;
+
+type CliWallet = dyn WalletInst<
+	'static,
+	DefaultLCProvider<'static, HTTPNodeClient, ExtKeychain>,
+	HTTPNodeClient,
+	ExtKeychain,
+>;
 
 fn safe_command_error(error: &impl std::fmt::Display) -> String {
 	let rendered = error.to_string();
@@ -77,18 +85,7 @@ pub fn wallet_command(
 		node_client,
 		#[cfg(feature = "test-support")]
 		false,
-		|_: Arc<
-			mwc_wallet_util::Mutex<
-				Box<
-					dyn WalletInst<
-							'static,
-							DefaultLCProvider<'static, HTTPNodeClient, _>,
-							HTTPNodeClient,
-							_,
-						> + 'static,
-				>,
-			>,
-		>| {},
+		|_: Arc<mwc_wallet_util::Mutex<Box<CliWallet>>>| {},
 	);
 
 	// we need to give log output a chance to catch up before exiting

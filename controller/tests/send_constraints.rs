@@ -53,11 +53,11 @@ fn send_constraints_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Er
 		.path;
 	let (_, _, outputs) = api.retrieve_outputs(mask.as_ref(), false, true, None)?;
 	let coin = outputs.iter().min_by_key(|o| o.output.height).unwrap();
-	let coin_hex = mwc_wallet_util::mwc_util::to_hex(&coin.commit.0);
+	let coin_hex = mwc_wallet_util::mwc_util::to_hex(coin.commit.as_bytes());
 	let excluded: HashSet<String> = outputs
 		.iter()
 		.filter(|o| o.output.key_id != coin.output.key_id)
-		.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
+		.map(|o| mwc_wallet_util::mwc_util::to_hex(o.commit.as_bytes()))
 		.collect();
 	let other = api.create_account_path(mask.as_ref(), "other")?;
 	api.set_active_account(mask.as_ref(), "other")?;
@@ -322,7 +322,7 @@ fn refreshed_late_lock_impl(test_dir: &str) -> Result<(), mwc_wallet_controller:
 	let initial_excluded: HashSet<String> = outputs
 		.iter()
 		.filter(|o| o.output.key_id != original.output.key_id)
-		.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
+		.map(|o| mwc_wallet_util::mwc_util::to_hex(o.commit.as_bytes()))
 		.collect();
 	let args = InitTxArgs {
 		src_acct_name: Some("default".to_owned()),
@@ -357,10 +357,12 @@ fn refreshed_late_lock_impl(test_dir: &str) -> Result<(), mwc_wallet_controller:
 	let replacement = outputs.iter().find(|o| o.output.height == 11).unwrap();
 	let all_outputs: HashSet<String> = outputs
 		.iter()
-		.map(|o| mwc_wallet_util::mwc_util::to_hex(&o.commit.0))
+		.map(|o| mwc_wallet_util::mwc_util::to_hex(o.commit.as_bytes()))
 		.collect();
 	let mut fresh = all_outputs.clone();
-	fresh.remove(&mwc_wallet_util::mwc_util::to_hex(&replacement.commit.0));
+	fresh.remove(&mwc_wallet_util::mwc_util::to_hex(
+		replacement.commit.as_bytes(),
+	));
 	// Omit the old exclusions from this request to exercise their persistence.
 	fresh.retain(|commit| !initial_excluded.contains(commit));
 	let other = api.create_account_path(mask.as_ref(), "other")?;
@@ -499,7 +501,9 @@ fn maturing_exclusion_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 		minimum_confirmations: 10,
 		selection_strategy_is_use_all: false,
 		target_slate_version: Some(4),
-		excluded_outputs: HashSet::from([mwc_wallet_util::mwc_util::to_hex(&locked.commit.0)]),
+		excluded_outputs: HashSet::from([mwc_wallet_util::mwc_util::to_hex(
+			locked.commit.as_bytes(),
+		)]),
 		estimate_only: Some(true),
 		..Default::default()
 	};

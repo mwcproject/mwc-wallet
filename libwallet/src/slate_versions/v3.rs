@@ -21,17 +21,16 @@
 use crate::error::Error;
 use crate::proof::proofaddress::ProvableAddress;
 use crate::slate::CompatKernelFeatures;
-use mwc_wallet_util::mwc_core::core::transaction::OutputFeatures;
+use mwc_wallet_util::mwc_core::core::transaction::{OutputFeatures, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::libtx::secp_ser;
 use mwc_wallet_util::mwc_core::map_vec;
 use mwc_wallet_util::mwc_crates::secp;
 use mwc_wallet_util::mwc_crates::secp::key::PublicKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::{Commitment, RangeProof};
+use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 use mwc_wallet_util::mwc_crates::secp::AggSigSignature;
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::mwc_keychain::BlindingFactor;
-use mwc_wallet_util::mwc_util::{from_hex, ToHex};
 use std::convert::TryFrom;
 
 use crate::slate::{ParticipantData, PaymentInfo, Slate, VersionCompatInfo};
@@ -112,108 +111,35 @@ pub fn sig_is_blank(s: &secp::AggSigSignature) -> bool {
 	s == &secp::AggSigSignature::blank()
 }
 
-pub fn blank_commitment() -> Commitment {
-	Commitment([0; secp::constants::PEDERSEN_COMMITMENT_SIZE])
-}
-
-pub fn commitment_is_blank(commitment: &Commitment) -> bool {
-	commitment.0.iter().all(|b| *b == 0)
-}
-
-pub(crate) mod kernel_excess_serde {
-	use super::*;
-	use mwc_wallet_util::mwc_crates::serde::{Deserializer, Serializer};
-
-	pub fn serialize<S>(commitment: &Commitment, serializer: S) -> Result<S::Ok, S::Error>
-	where
-		S: Serializer,
-	{
-		use mwc_wallet_util::mwc_crates::serde::ser::Error;
-
-		if commitment_is_blank(commitment) {
-			return serializer
-				.serialize_str(&[0u8; secp::constants::PEDERSEN_COMMITMENT_SIZE].to_hex());
-		}
-		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::Commit)
-			.map_err(|err| Error::custom(format!("Unable create Secp, {}", err)))?;
-		secp.validate_commitment(commitment).map_err(|err| {
-			Error::custom(format!("Invalid Commit {}, {}", commitment.to_hex(), err))
-		})?;
-		serializer.serialize_str(&commitment.to_hex())
-	}
-
-	pub fn deserialize<'de, D>(deserializer: D) -> Result<Commitment, D::Error>
-	where
-		D: Deserializer<'de>,
-	{
-		use mwc_wallet_util::mwc_crates::serde::de::Error;
-
-		let string = String::deserialize(deserializer)?;
-		let bytes = from_hex(&string).map_err(|err| {
-			Error::custom(format!("Fail to parse Commit from HEX {}, {}", string, err))
-		})?;
-		if bytes.len() != secp::constants::PEDERSEN_COMMITMENT_SIZE {
-			return Err(Error::invalid_length(
-				bytes.len(),
-				&"PEDERSEN_COMMITMENT_SIZE bytes",
-			));
-		}
-		if bytes.iter().all(|v| *v == 0) {
-			return Ok(blank_commitment());
-		}
-		let commitment = Commitment::from_vec(bytes)
-			.map_err(|err| Error::custom(format!("Invalid Commit {}, {}", string, err)))?;
-		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::Commit)
-			.map_err(|err| Error::custom(format!("Unable create Secp, {}", err)))?;
-		secp.validate_commitment(&commitment)
-			.map_err(|err| Error::custom(format!("Invalid Commit {}, {}", string, err)))?;
-		Ok(commitment)
-	}
-}
-
+// Only wallet slates support an unsigned kernel. Delegate all nonblank
+// signatures to the same compact codec used by core transaction JSON.
 pub(crate) mod kernel_sig_serde {
 	use super::*;
 	use mwc_wallet_util::mwc_crates::serde::{Deserializer, Serializer};
 
-	pub fn serialize<S>(sig: &secp::AggSigSignature, serializer: S) -> Result<S::Ok, S::Error>
-	where
-		S: Serializer,
-	{
-		use mwc_wallet_util::mwc_crates::serde::ser::Error;
-
+	pub fn serialize<S: Serializer>(
+		sig: &AggSigSignature,
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
 		if sig_is_blank(sig) {
-			return serializer.serialize_str(&[0u8; 64].to_hex());
+			return serializer.serialize_str(&"00".repeat(secp::constants::AGG_SIGNATURE_SIZE));
 		}
-		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::None)
-			.map_err(|err| Error::custom(format!("Unable create Secp, {}", err)))?;
-		let sig_ser = sig
-			.serialize_compact(&secp)
-			.map_err(|err| Error::custom(format!("Unable serialize signature, {}", err)))?;
-		serializer.serialize_str(&sig_ser.as_ref().to_hex())
+		secp_ser::sig_serde::serialize(sig, serializer)
 	}
 
-	pub fn deserialize<'de, D>(deserializer: D) -> Result<secp::AggSigSignature, D::Error>
-	where
-		D: Deserializer<'de>,
-	{
-		use mwc_wallet_util::mwc_crates::serde::de::Error;
+	pub(super) fn parse<E: serde::de::Error>(text: String) -> Result<AggSigSignature, E> {
+		let hex = text.trim();
+		let hex = hex.strip_prefix("0x").unwrap_or(hex);
+		if hex.len() == 2 * secp::constants::AGG_SIGNATURE_SIZE && hex.bytes().all(|b| b == b'0') {
+			return Ok(AggSigSignature::blank());
+		}
+		secp_ser::sig_serde::deserialize(serde::de::value::StringDeserializer::<E>::new(text))
+	}
 
-		let string = String::deserialize(deserializer)?;
-		let bytes = from_hex(&string).map_err(|err| {
-			Error::custom(format!("Fail to parse signature HEX {}, {}", string, err))
-		})?;
-		if bytes.len() != 64 {
-			return Err(Error::invalid_length(bytes.len(), &"64 bytes"));
-		}
-		let mut compact = [0u8; 64];
-		compact.copy_from_slice(&bytes);
-		if compact.iter().all(|v| *v == 0) {
-			return Ok(secp::AggSigSignature::blank());
-		}
-		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::None)
-			.map_err(|err| Error::custom(format!("Unable create Secp, {}", err)))?;
-		secp::AggSigSignature::from_compact(&secp, &compact)
-			.map_err(|err| Error::custom(format!("Fail to decode signature, {}", err)))
+	pub fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<AggSigSignature, D::Error> {
+		parse(String::deserialize(deserializer)?)
 	}
 }
 
@@ -221,55 +147,23 @@ pub(crate) mod option_aggsig_serde {
 	use super::*;
 	use mwc_wallet_util::mwc_crates::serde::{Deserializer, Serializer};
 
-	pub fn serialize<S>(
-		sig: &Option<secp::AggSigSignature>,
+	pub fn serialize<S: Serializer>(
+		sig: &Option<AggSigSignature>,
 		serializer: S,
-	) -> Result<S::Ok, S::Error>
-	where
-		S: Serializer,
-	{
-		use mwc_wallet_util::mwc_crates::serde::ser::Error;
-
-		let sig = match sig {
-			Some(sig) if !sig_is_blank(sig) => sig,
-			_ => return serializer.serialize_none(),
-		};
-		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::None)
-			.map_err(|err| Error::custom(format!("Unable create Secp, {}", err)))?;
-		let sig_ser = sig
-			.serialize_compact(&secp)
-			.map_err(|err| Error::custom(format!("Unable serialize signature, {}", err)))?;
-		serializer.serialize_str(&sig_ser.as_ref().to_hex())
+	) -> Result<S::Ok, S::Error> {
+		match sig {
+			Some(sig) if !sig_is_blank(sig) => kernel_sig_serde::serialize(sig, serializer),
+			_ => serializer.serialize_none(),
+		}
 	}
 
-	pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<secp::AggSigSignature>, D::Error>
-	where
-		D: Deserializer<'de>,
-	{
-		use mwc_wallet_util::mwc_crates::serde::de::Error;
-
-		Option::<String>::deserialize(deserializer).and_then(|res| match res {
-			Some(string) => from_hex(&string)
-				.map_err(|err| {
-					Error::custom(format!("Fail to parse signature HEX {}, {}", string, err))
-				})
-				.and_then(|bytes: Vec<u8>| {
-					if bytes.len() != 64 {
-						return Err(Error::invalid_length(bytes.len(), &"64 bytes"));
-					}
-					let mut compact = [0u8; 64];
-					compact.copy_from_slice(&bytes);
-					if compact.iter().all(|v| *v == 0) {
-						return Ok(None);
-					}
-					let secp = secp::Secp256k1::with_caps(secp::ContextFlag::None)
-						.map_err(|err| Error::custom(format!("Unable create Secp, {}", err)))?;
-					secp::AggSigSignature::from_compact(&secp, &compact)
-						.map(Some)
-						.map_err(|err| Error::custom(format!("Fail to decode signature, {}", err)))
-				}),
-			None => Ok(None),
-		})
+	pub fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<Option<AggSigSignature>, D::Error> {
+		let sig = Option::<String>::deserialize(deserializer)?
+			.map(kernel_sig_serde::parse)
+			.transpose()?;
+		Ok(sig.filter(|s| !sig_is_blank(s)))
 	}
 }
 
@@ -437,11 +331,7 @@ pub struct InputV3 {
 	/// We will check maturity for coinbase output.
 	pub features: OutputFeatures,
 	/// The commit referencing the output being spent.
-	#[serde(
-		serialize_with = "secp_ser::as_hex",
-		deserialize_with = "secp_ser::commitment_from_hex"
-	)]
-	pub commit: Commitment,
+	pub commit: ValidatedCommitment,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -450,11 +340,7 @@ pub struct OutputV3 {
 	/// Options for an output's structure or use
 	pub features: OutputFeatures,
 	/// The homomorphic commitment representing the output amount
-	#[serde(
-		serialize_with = "secp_ser::as_hex",
-		deserialize_with = "secp_ser::commitment_from_hex"
-	)]
-	pub commit: Commitment,
+	pub commit: ValidatedCommitment,
 	/// A proof that the commitment is in the right range
 	#[serde(
 		serialize_with = "secp_ser::rangeproof_as_hex",
@@ -475,11 +361,9 @@ pub struct TxKernelV3 {
 	/// The max lock_height of all *inputs* to this transaction
 	#[serde(with = "secp_ser::string_or_u64")]
 	pub lock_height: u64,
-	/// Remainder of the sum of all transaction commitments. If the transaction
-	/// is well formed, amounts components should sum to zero and the excess
-	/// is hence a valid public key.
-	#[serde(with = "kernel_excess_serde")]
-	pub excess: Commitment,
+	/// A pending kernel can omit the excess, encoded as 33 zero bytes.
+	#[serde(with = "secp_ser::kernel_excess_serde")]
+	pub excess: Option<ValidatedCommitment>,
 	/// The signature proving the excess is a valid public key, which signs
 	/// the transaction fee.
 	#[serde(with = "kernel_sig_serde")]
@@ -830,6 +714,7 @@ impl From<&TxKernelV3> for TxKernelV2 {
 mod tests {
 	use super::*;
 	use mwc_wallet_util::mwc_crates::serde_json;
+	use mwc_wallet_util::mwc_util::from_hex;
 
 	#[derive(Serialize, Deserialize)]
 	#[serde(crate = "serde")]
@@ -869,7 +754,7 @@ mod tests {
 			features: KernelFeatures::Plain {
 				fee: FeeFields::new(42).unwrap(),
 			},
-			excess: secp.commit_value(1).unwrap(),
+			excess: Some(secp.commit_value(1).unwrap().try_into().unwrap()),
 			excess_sig: AggSigSignature::from_compact(&secp, &from_hex(legacy_signature).unwrap())
 				.unwrap(),
 		};
@@ -878,7 +763,29 @@ mod tests {
 		let value = transaction_to_legacy_json(&tx).unwrap();
 		assert_eq!(value["body"]["kernels"][0]["excess_sig"], legacy_signature);
 		let decoded: Transaction = serde_json::from_value(value).unwrap();
+		assert_eq!(decoded.kernels()[0].excess, kernel.excess);
 		assert_eq!(decoded.kernels()[0].excess_sig, kernel.excess_sig);
+
+		let mut versioned = TxKernelV3::from(&kernel);
+		versioned.excess = None;
+		assert!(TxKernel::try_from(&versioned).is_err());
+	}
+
+	#[test]
+	fn optional_signatures_normalize_legacy_blanks_to_null() {
+		for value in [
+			serde_json::Value::Null,
+			serde_json::json!("00".repeat(64)),
+			serde_json::json!(format!(" 0x{} ", "00".repeat(64))),
+		] {
+			let parsed: OptionalSignature =
+				serde_json::from_value(serde_json::json!({"sig": value})).unwrap();
+			assert!(parsed.sig.is_none());
+			assert_eq!(
+				serde_json::to_value(parsed).unwrap(),
+				serde_json::json!({"sig": null})
+			);
+		}
 	}
 
 	#[test]
@@ -896,7 +803,7 @@ mod tests {
 			features: CompatKernelFeatures::Plain,
 			fee: 0,
 			lock_height: 0,
-			excess: blank_commitment(),
+			excess: None,
 			excess_sig: AggSigSignature::blank(),
 		};
 
@@ -910,8 +817,11 @@ mod tests {
 			serde_json::Value::String("00".repeat(64))
 		);
 
+		let v2: TxKernelV2 = serde_json::from_value(value.clone())?;
+		assert!(v2.excess.is_none());
+		assert_eq!(serde_json::to_value(v2)?, value);
 		let decoded: TxKernelV3 = serde_json::from_value(value)?;
-		assert!(commitment_is_blank(&decoded.excess));
+		assert!(decoded.excess.is_none());
 		assert!(sig_is_blank(&decoded.excess_sig));
 		Ok(())
 	}
@@ -923,7 +833,7 @@ mod tests {
 		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
 		let output = OutputV3 {
 			features: OutputFeatures::Plain,
-			commit: secp.commit_value(1).unwrap(),
+			commit: secp.commit_value(1).unwrap().try_into().unwrap(),
 			proof: RangeProof::zero(),
 		};
 		let mut value = serde_json::to_value(&output).unwrap();
@@ -936,8 +846,6 @@ mod tests {
 
 	#[test]
 	fn output_proof_round_trips_with_valid_length() -> Result<(), Box<dyn std::error::Error>> {
-		// commitment_from_hex validates commitments, so the zeroed
-		// blank_commitment() cannot be used for the round trip.
 		let ctx = secp::Secp256k1::with_caps(secp::ContextFlag::Commit)
 			.map_err(|e| format!("Unable to create secp context, {}", e))?;
 		let blind = secp::key::SecretKey::from_slice(&ctx, &[1u8; 32])
@@ -945,7 +853,8 @@ mod tests {
 		let output = OutputV3 {
 			features: OutputFeatures::Plain,
 			commit: ctx
-				.commit(0u64, blind)
+				.commit(0, blind)
+				.and_then(|commit| ValidatedCommitment::new(&ctx, commit))
 				.map_err(|e| format!("Unable to build commitment, {}", e))?,
 			proof: RangeProof::from_bytes(&[7u8; secp::constants::MAX_PROOF_SIZE])
 				.map_err(|e| format!("Invalid range proof, {}", e))?,

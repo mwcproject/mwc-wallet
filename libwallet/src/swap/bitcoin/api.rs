@@ -433,7 +433,7 @@ where
 			let mut plan = BtcRefundPlan::new(outputs.clone())?;
 			if let Some(saved) = &data.refund_transaction {
 				// Preserve an existing transaction even if listunspent hides its inputs.
-				let assigned: std::collections::HashSet<_> =
+				let assigned: std::collections::HashSet<bitcoin::OutPoint> =
 					saved.inputs.iter().map(|o| o.out_point).collect();
 				plan.pending.retain(|o| !assigned.contains(&o.out_point));
 				plan.batches.push(BtcRefundBatch {
@@ -567,7 +567,7 @@ where
 			None => {
 				let carry = spends_carry.then(|| selected[0].clone());
 				let original_inputs = &selected[usize::from(spends_carry)..];
-				let assigned: std::collections::HashSet<_> =
+				let assigned: std::collections::HashSet<bitcoin::OutPoint> =
 					original_inputs.iter().map(|o| o.out_point).collect();
 				let mut ordered = original_inputs.to_vec();
 				// Only a carry output funds later batches. A direct payout's fee
@@ -708,15 +708,10 @@ where
 	}
 
 	/// Find the confirmation height using the transaction's expected kernel.
-	/// An all-zero excess is a valid placeholder in an unfinished local slate.
-	/// For example, the buyer keeps its partially signed lock slate while the
-	/// seller finalizes the kernel and broadcasts the transaction. The buyer's
-	/// copy can therefore still have zero excess after the transaction confirms.
-	/// Zero is not a valid finalized on-chain kernel excess. When `derive_kernel`
-	/// is enabled, calculate the expected excess from the slate's inputs, outputs,
-	/// fee, and offset regardless of the stored excess: the other party can supply
-	/// a nonzero excess from an unrelated transaction. Derivation requires a
-	/// non-compact slate so that the transaction body determines the excess.
+	/// A buyer's local slate can still lack an excess after the seller finalizes
+	/// and broadcasts the transaction. For slates finalized by the other party,
+	/// derive the expected excess from the non-compact body even if a stored
+	/// excess is present. The stored excess may refer to an unrelated transaction.
 	fn get_slate_confirmation_height(
 		&self,
 		secp: &Secp256k1,
@@ -742,16 +737,15 @@ where
 			// The other party finalizes these slates, but their transaction bodies
 			// already determine the expected kernel excess. An output match alone
 			// could be seller change from a different transaction with no swap lock.
-			slate.calc_excess(secp)?
+			&slate.calc_excess(secp)?
+		} else if let Some(excess) = kernel.excess.as_ref() {
+			excess
 		} else {
-			if kernel.excess.0.iter().all(|byte| *byte == 0) {
-				return Ok(None);
-			}
-			kernel.excess
+			return Ok(None);
 		};
 		match self
 			.node_client
-			.get_kernel(&excess, Some(slate.height), Some(max_height))?
+			.get_kernel(excess, Some(slate.height), Some(max_height))?
 		{
 			Some((_tx_kernel, height, _mmr_index)) if height <= max_height => Ok(Some(height)),
 			_ => Ok(None),
@@ -1191,7 +1185,7 @@ where
 		let is_seller = swap.is_seller();
 
 		let btc_data = swap.secondary_data.unwrap_btc()?;
-		let mut redeem_txs: Vec<_> = btc_data
+		let mut redeem_txs: Vec<Txid> = btc_data
 			.redeem_tx
 			.iter()
 			.chain(btc_data.redeem_tx_candidates.iter())

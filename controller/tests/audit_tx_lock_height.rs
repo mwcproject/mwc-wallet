@@ -144,8 +144,11 @@ fn repeated_compact_lock_preserves_original_proof() -> Result<(), Box<dyn std::e
 				if message.contains("original proof and construction height are unavailable"))
 			);
 			wallet_inst!(wallet1, w);
-			let (id, mmr, _) = original_context.get_outputs().remove(0);
-			assert_eq!(w.get(&id, &mmr)?.height, 11);
+			let (id, mmr, _) = original_context
+				.get_outputs()
+				.first()
+				.expect("change output");
+			assert_eq!(w.get(id, mmr)?.height, 11);
 			let mut batch = w.batch(&secp, m)?;
 			batch.save_private_context(&secp, slate.id.as_bytes(), 0, &original_context)?;
 			batch.commit()?;
@@ -174,9 +177,9 @@ fn repeated_compact_lock_preserves_original_proof() -> Result<(), Box<dyn std::e
 				let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 				wallet_inst!(wallet1, w);
 				let context = w.get_private_context(&secp, m, slate.id.as_bytes(), 0)?;
-				let (id, mmr, _) = context.get_outputs().remove(0);
+				let (id, mmr, _) = context.get_outputs().first().expect("change output");
 				assert_eq!(context.output_build_heights, vec![(id.clone(), 10)]);
-				let stored_output = w.get(&id, &mmr)?;
+				let stored_output = w.get(id, mmr)?;
 				let tx = w.get_stored_tx_by_uuid(&slate.id.to_string(), false)?;
 				let output = &tx.outputs()[0];
 				assert_eq!(output.commitment(), original_output.commitment());
@@ -210,7 +213,7 @@ fn repeated_compact_lock_preserves_original_proof() -> Result<(), Box<dyn std::e
 				let expected_key = keychain.derive_key(
 					&secp,
 					stored_output.value,
-					&id,
+					id,
 					SwitchCommitmentType::Regular,
 				)?;
 				assert_eq!(checked_info.value, stored_output.value);

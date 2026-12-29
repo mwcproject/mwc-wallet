@@ -23,7 +23,8 @@ use mwc_wallet_impls::test_framework::{self, LocalWalletClient};
 use mwc_wallet_libwallet::proof::proofaddress::ProvableAddress;
 use mwc_wallet_libwallet::types::TxSession;
 use mwc_wallet_libwallet::{
-	Error, InitTxArgs, IssueInvoiceTxArgs, SlatePurpose, SlateVersion, VersionedSlate,
+	Error, InitTxArgs, IssueInvoiceTxArgs, OutputData, SlatePurpose, SlateVersion, TxLogEntry,
+	VersionedSlate,
 };
 use mwc_wallet_util::mwc_core::consensus::MAX_BLOCK_WEIGHT;
 use mwc_wallet_util::mwc_core::core::{transaction::Weighting, Transaction};
@@ -176,8 +177,8 @@ fn invoice_slatepack_size_impl(test_dir: &str) -> Result<(), mwc_wallet_controll
 		assert!(tx_pool.lock().is_empty());
 		Ok(format!(
 			"{:?} {:?}",
-			w.tx_log_iter()?.collect::<Vec<_>>(),
-			w.iter()?.collect::<Vec<_>>()
+			w.tx_log_iter()?.collect::<Vec<TxLogEntry>>(),
+			w.iter()?.collect::<Vec<OutputData>>()
 		))
 	};
 	let before = pending_state()?;

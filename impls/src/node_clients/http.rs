@@ -19,7 +19,7 @@ use mwc_wallet_libwallet::slate_versions::v3::transaction_to_legacy_json;
 use mwc_wallet_libwallet::{HeaderInfo, NodeHeaderLink};
 use mwc_wallet_libwallet::{NodeClient, NodeConnectionId, NodeOutputDetails, NodeVersionInfo};
 use mwc_wallet_util::mwc_api::{self, LocatedTxKernel, OutputListing, OutputPrintable};
-use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel};
+use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel, ValidatedCommitment};
 use mwc_wallet_util::mwc_crates::futures::TryStreamExt;
 use mwc_wallet_util::mwc_crates::futures::stream::FuturesUnordered;
 use mwc_wallet_util::mwc_crates::lru::LruCache;
@@ -232,7 +232,8 @@ struct HTTPNodeClientState {
 	node_version_info: CachedValue<NodeConnectionId, NodeVersionInfo>,
 	chain_tip: CachedValue<NodeConnectionId, (u64, String, u64)>,
 	header_info: CachedValue<(NodeConnectionId, u64), HeaderInfo>,
-	block_info: CachedValue<(NodeConnectionId, u64), mwc_api::BlockPrintable>,
+	// Cloned clients have independent caches but can share immutable block data.
+	block_info: CachedValue<(NodeConnectionId, u64), Arc<mwc_api::BlockPrintable>>,
 }
 
 impl Clone for HTTPNodeClient {
@@ -414,60 +415,6 @@ impl HTTPNodeClient {
 					}
 				},
 			}
-		}
-	}
-
-	/// Get kernel implementation
-	fn get_kernel_impl(
-		&self,
-		excess: &pedersen::Commitment,
-		min_height: Option<u64>,
-		max_height: Option<u64>,
-		counter: i32,
-	) -> Result<Option<(TxKernel, u64, u64)>, mwc_wallet_libwallet::Error> {
-		let method = "get_kernel";
-		let params = json!([excess.0.as_ref().to_hex(), min_height, max_height]);
-		// have to handle this manually since the error needs to be parsed
-		let (node_url, connection_id) = self.node_url_with_connection()?;
-		let url = node_api_url(&node_url, &["v2", "foreign"])?;
-		let req = build_request(method, &params);
-		let res =
-			self.state
-				.client
-				.post::<Request, Response>(url.as_str(), self.node_api_secret(), &req);
-
-		match res {
-			Err(e) => {
-				let safe_error = safe_node_error(&e);
-				if counter > 0 {
-					debug!("Retry to call API get_kernel, {}", safe_error);
-					self.increase_index_if_current(connection_id);
-					// The retry branch requires a positive counter.
-					#[allow(
-						clippy::arithmetic_side_effects,
-						reason = "the retry counter is checked greater than zero"
-					)]
-					return self.get_kernel_impl(excess, min_height, max_height, counter - 1);
-				}
-				let report = format!("Error calling {}: {}", method, safe_error);
-				error!("{}", report);
-				Err(mwc_wallet_libwallet::Error::ClientCallback(report))
-			}
-			Ok(inner) => match inner.into_result::<LocatedTxKernel>(&req.id) {
-				Ok(r) => {
-					validate_located_kernel_response(excess, min_height, max_height, r).map(Some)
-				}
-				Err(e) if is_kernel_not_found_error(&e, &params) => Ok(None),
-				Err(e) => {
-					let report = format!(
-						"Unable to parse response for {}: {}",
-						method,
-						safe_node_error(&e)
-					);
-					error!("{}", report);
-					Err(mwc_wallet_libwallet::Error::ClientCallback(report))
-				}
-			},
 		}
 	}
 
@@ -835,11 +782,49 @@ impl NodeClient for HTTPNodeClient {
 	/// Get kernel implementation
 	fn get_kernel(
 		&self,
-		excess: &pedersen::Commitment,
+		excess: &ValidatedCommitment,
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<Option<(TxKernel, u64, u64)>, mwc_wallet_libwallet::Error> {
-		self.get_kernel_impl(excess, min_height, max_height, NODE_CALL_RETRY)
+		let params = json!([excess, min_height, max_height]);
+		let req = build_request("get_kernel", &params);
+		let mut retries_remaining = NODE_CALL_RETRY;
+		let response = loop {
+			let (node_url, connection_id) = self.node_url_with_connection()?;
+			let url = node_api_url(&node_url, &["v2", "foreign"])?;
+			match self.state.client.post::<Request, Response>(
+				url.as_str(),
+				self.node_api_secret(),
+				&req,
+			) {
+				Ok(response) => break response,
+				Err(e) if retries_remaining > 0 => {
+					debug!("Retry to call API get_kernel, {}", safe_node_error(&e));
+					self.increase_index_if_current(connection_id);
+					retries_remaining = retries_remaining.saturating_sub(1);
+				}
+				Err(e) => {
+					let report = format!("Error calling get_kernel: {}", safe_node_error(&e));
+					error!("{}", report);
+					return Err(mwc_wallet_libwallet::Error::ClientCallback(report));
+				}
+			}
+		};
+
+		match response.into_result::<LocatedTxKernel>(&req.id) {
+			Ok(kernel) => {
+				validate_located_kernel_response(excess, min_height, max_height, kernel).map(Some)
+			}
+			Err(e) if is_kernel_not_found_error(&e, &params) => Ok(None),
+			Err(e) => {
+				let report = format!(
+					"Unable to parse response for get_kernel: {}",
+					safe_node_error(&e)
+				);
+				error!("{}", report);
+				Err(mwc_wallet_libwallet::Error::ClientCallback(report))
+			}
+		}
 	}
 
 	/// Retrieve output details from node.
@@ -852,8 +837,8 @@ impl NodeClient for HTTPNodeClient {
 	/// duplicates. A node violating that RPC contract is outside the threat model.
 	fn get_outputs_from_node(
 		&self,
-		wallet_outputs: &Vec<pedersen::Commitment>,
-	) -> Result<HashMap<pedersen::Commitment, NodeOutputDetails>, mwc_wallet_libwallet::Error> {
+		wallet_outputs: &[pedersen::Commitment],
+	) -> Result<HashMap<ValidatedCommitment, NodeOutputDetails>, mwc_wallet_libwallet::Error> {
 		if wallet_outputs.is_empty() {
 			return Ok(HashMap::new());
 		}
@@ -884,28 +869,26 @@ impl NodeClient for HTTPNodeClient {
 		};
 		trace!("Output query chunk size is: {}", chunk_size);
 
+		// Reuse the encoded chunks if a node fails and the request must be retried.
+		let params: Vec<serde_json::Value> = wallet_outputs
+			.chunks(chunk_size)
+			.map(|chunk| {
+				let commits: Vec<String> = chunk.iter().map(ToHex::to_hex).collect();
+				json!([commits, null, null, false, false])
+			})
+			.collect();
+		let requests: Vec<Request> = params
+			.iter()
+			.map(|params| build_request("get_outputs", params))
+			.collect();
 		let mut retries_remaining = NODE_CALL_RETRY;
 		'retry: loop {
-			let query_params: Vec<String> = wallet_outputs
-				.iter()
-				.map(|commit| commit.as_ref().to_hex())
-				.collect();
 			let (node_url, connection_id) = self.node_url_with_connection()?;
 			let url = node_api_url(&node_url, &["v2", "foreign"])?;
 			let api_secret = self.node_api_secret();
 			let context_id = self.state.client.context_id();
 			let cl = self.state.client.clone();
-			let task = async move {
-				let params: Vec<_> = query_params
-					.chunks(chunk_size)
-					.map(|commits| json!([commits, null, null, false, false]))
-					.collect();
-
-				let mut requests = Vec::with_capacity(params.len());
-				for params in &params {
-					requests.push(build_request("get_outputs", params));
-				}
-
+			let task = async {
 				let mut tasks = Vec::with_capacity(requests.len());
 				let cl = &cl;
 				let url = url.as_str();
@@ -918,17 +901,16 @@ impl NodeClient for HTTPNodeClient {
 					});
 				}
 
-				let tasks: FuturesUnordered<_> = tasks.into_iter().collect();
+				let tasks = FuturesUnordered::from_iter(tasks);
 				tasks.try_collect().await
 			};
 
-			let response: Result<Vec<_>, _> =
-				mwc_util::run_global_async_block(task).map_err(|e| {
-					mwc_wallet_libwallet::Error::ClientCallback(format!(
-						"Async runtime error, {}",
-						e
-					))
-				})?;
+			let response: Result<
+				Vec<(Response, serde_json::Value)>,
+				crate::client_utils::ClientError,
+			> = mwc_util::run_global_async_block(task).map_err(|e| {
+				mwc_wallet_libwallet::Error::ClientCallback(format!("Async runtime error, {}", e))
+			})?;
 
 			let results: Vec<OutputPrintable> = match response {
 				Ok(responses) => {
@@ -985,7 +967,6 @@ impl NodeClient for HTTPNodeClient {
 				output_details.insert(
 					output.commit,
 					NodeOutputDetails {
-						commit: output.commit.as_ref().to_hex(),
 						height,
 						mmr_index: output.mmr_index,
 					},
@@ -1005,11 +986,11 @@ impl NodeClient for HTTPNodeClient {
 		(
 			u64,
 			u64,
-			Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)>,
+			Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)>,
 		),
 		mwc_wallet_libwallet::Error,
 	> {
-		let mut api_outputs: Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)> =
+		let mut api_outputs: Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)> =
 			Vec::new();
 
 		let params = json!([start_index, end_index, max_outputs, Some(true)]);
@@ -1111,7 +1092,8 @@ impl NodeClient for HTTPNodeClient {
 					.block_info
 					.get_value(&(expected_connection, height))
 				{
-					result_blocks.push(b); // using cache
+					// Materialize the owned response after releasing the cache lock.
+					result_blocks.push((*b).clone());
 				} else {
 					let params =
 						json!([Some(height), None::<Option<String>>, None::<Option<String>>]);
@@ -1142,16 +1124,18 @@ impl NodeClient for HTTPNodeClient {
 
 			if !tasks.is_empty() {
 				let task = async {
-					let task: FuturesUnordered<_> = tasks.into_iter().collect();
+					let task = FuturesUnordered::from_iter(tasks);
 					task.try_collect().await
 				};
-				let res: Result<Vec<(mwc_api::BlockPrintable, NodeConnectionId)>, _> =
-					mwc_util::run_global_async_block(task).map_err(|e| {
-						mwc_wallet_libwallet::Error::ClientCallback(format!(
-							"get_blocks_by_height: async runtime error: {}",
-							safe_node_error(&e)
-						))
-					})?;
+				let res: Result<
+					Vec<(mwc_api::BlockPrintable, NodeConnectionId)>,
+					mwc_wallet_libwallet::Error,
+				> = mwc_util::run_global_async_block(task).map_err(|e| {
+					mwc_wallet_libwallet::Error::ClientCallback(format!(
+						"get_blocks_by_height: async runtime error: {}",
+						safe_node_error(&e)
+					))
+				})?;
 				match res {
 					Ok(blocks) => {
 						for (block, connection_id) in blocks {
@@ -1163,7 +1147,7 @@ impl NodeClient for HTTPNodeClient {
 							}
 							self.state
 								.block_info
-								.set_value((connection_id, block.header.height), block.clone());
+								.set_value((connection_id, block.header.height), Arc::new(block.clone()));
 							result_blocks.push(block);
 						}
 					}
@@ -1571,6 +1555,16 @@ mod tests {
 		assert_eq!(blocks[0].outputs.len(), 1);
 		assert_eq!(blocks[0].outputs[0].block_height, Some(height));
 		assert_eq!(blocks[0].outputs[0].context_id, 0);
+
+		let cloned = client.clone();
+		let key = (client.get_node_connection_id().unwrap(), height);
+		let original = client.state.block_info.get_value(&key).unwrap();
+		let cached = cloned.state.block_info.get_value(&key).unwrap();
+		assert!(Arc::ptr_eq(&original, &cached));
+		cloned.state.block_info.clean();
+		assert!(cloned.state.block_info.get_value(&key).is_none());
+		let blocks = client.get_blocks_by_height(height, height, 1).unwrap();
+		assert_eq!(blocks[0].header.height, height);
 	}
 
 	#[test]
@@ -1913,9 +1907,9 @@ mod tests {
 		));
 	}
 
-	fn located_kernel(excess: Commitment, height: u64) -> LocatedTxKernel {
+	fn located_kernel(excess: ValidatedCommitment, height: u64) -> LocatedTxKernel {
 		let mut tx_kernel = TxKernel::empty().expect("empty test kernel must build");
-		tx_kernel.excess = excess;
+		tx_kernel.excess = Some(excess);
 		LocatedTxKernel {
 			tx_kernel,
 			height,
@@ -1925,8 +1919,11 @@ mod tests {
 
 	#[test]
 	fn located_kernel_response_must_match_the_request() {
-		let requested = Commitment::from_vec(vec![0; 33]).unwrap();
-		let different = Commitment::from_vec(vec![1; 33]).unwrap();
+		use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let requested = secp.commit_value(1).unwrap().try_into().unwrap();
+		let different = secp.commit_value(2).unwrap().try_into().unwrap();
 
 		let valid = validate_located_kernel_response(
 			&requested,
@@ -1935,7 +1932,7 @@ mod tests {
 			located_kernel(requested, 15),
 		)
 		.unwrap();
-		assert_eq!(valid.0.excess, requested);
+		assert_eq!(valid.0.excess, Some(requested));
 		assert_eq!(valid.1, 15);
 		assert_eq!(valid.2, 7);
 
@@ -1946,6 +1943,13 @@ mod tests {
 				Some(20),
 				located_kernel(different, 15)
 			),
+			Err(mwc_wallet_libwallet::Error::Node(message))
+				if message.contains("different kernel")
+		));
+		let mut missing = located_kernel(requested, 15);
+		missing.tx_kernel.excess = None;
+		assert!(matches!(
+			validate_located_kernel_response(&requested, Some(10), Some(20), missing),
 			Err(mwc_wallet_libwallet::Error::Node(message))
 				if message.contains("different kernel")
 		));
@@ -2448,20 +2452,13 @@ mod tests {
 		for thr_idx in 0..threads_number {
 			let thr_idx = thr_idx;
 
-			let kernel_exist = Commitment::from_vec(
-				mwc_util::from_hex(
-					"0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb",
-				)
-				.unwrap(),
-			)
-			.unwrap();
-			let kernel_not_exist = Commitment::from_vec(
-				mwc_util::from_hex(
-					"0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efa",
-				)
-				.unwrap(),
-			)
-			.unwrap();
+			let kernel_exist: ValidatedCommitment =
+				"0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb".parse()?;
+			let kernel_not_exist = {
+				use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+				let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+				ValidatedCommitment::new(&secp, secp.commit_value(1)?)?
+			};
 
 			let outputs_exist: Vec<Commitment> = vec![
 				Commitment::from_vec(

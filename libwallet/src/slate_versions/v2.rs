@@ -37,14 +37,12 @@
 //!    block_header_version: u16,
 
 use crate::slate::CompatKernelFeatures;
-use crate::slate_versions::v3::{
-	kernel_excess_serde, kernel_sig_serde, option_aggsig_serde,
-};
-use mwc_wallet_util::mwc_core::core::transaction::OutputFeatures;
+use crate::slate_versions::v3::{kernel_sig_serde, option_aggsig_serde};
+use mwc_wallet_util::mwc_core::core::transaction::{OutputFeatures, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::libtx::secp_ser;
 use mwc_wallet_util::mwc_crates::secp;
 use mwc_wallet_util::mwc_crates::secp::key::PublicKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::{Commitment, RangeProof};
+use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 use mwc_wallet_util::mwc_crates::secp::AggSigSignature;
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
@@ -191,11 +189,7 @@ pub struct InputV2 {
 	/// We will check maturity for coinbase output.
 	pub features: OutputFeatures,
 	/// The commit referencing the output being spent.
-	#[serde(
-		serialize_with = "secp_ser::as_hex",
-		deserialize_with = "secp_ser::commitment_from_hex"
-	)]
-	pub commit: Commitment,
+	pub commit: ValidatedCommitment,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -204,11 +198,7 @@ pub struct OutputV2 {
 	/// Options for an output's structure or use
 	pub features: OutputFeatures,
 	/// The homomorphic commitment representing the output amount
-	#[serde(
-		serialize_with = "secp_ser::as_hex",
-		deserialize_with = "secp_ser::commitment_from_hex"
-	)]
-	pub commit: Commitment,
+	pub commit: ValidatedCommitment,
 	/// A proof that the commitment is in the right range
 	#[serde(
 		serialize_with = "secp_ser::rangeproof_as_hex",
@@ -229,11 +219,9 @@ pub struct TxKernelV2 {
 	/// The max lock_height of all *inputs* to this transaction
 	#[serde(with = "secp_ser::string_or_u64")]
 	pub lock_height: u64,
-	/// Remainder of the sum of all transaction commitments. If the transaction
-	/// is well formed, amounts components should sum to zero and the excess
-	/// is hence a valid public key.
-	#[serde(with = "kernel_excess_serde")]
-	pub excess: Commitment,
+	/// A pending kernel can omit the excess, encoded as 33 zero bytes.
+	#[serde(with = "secp_ser::kernel_excess_serde")]
+	pub excess: Option<ValidatedCommitment>,
 	/// The signature proving the excess is a valid public key, which signs
 	/// the transaction fee.
 	#[serde(with = "kernel_sig_serde")]
@@ -252,7 +240,7 @@ mod tests {
 		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
 		let output = OutputV2 {
 			features: OutputFeatures::Plain,
-			commit: secp.commit_value(1).unwrap(),
+			commit: secp.commit_value(1).unwrap().try_into().unwrap(),
 			proof: RangeProof::zero(),
 		};
 		let mut value = serde_json::to_value(&output).unwrap();

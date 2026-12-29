@@ -26,8 +26,7 @@ use crate::swap::fsm::state::StateId;
 use crate::swap::multisig;
 use crate::swap::owner_eth::get_eth_balance;
 use crate::{NodeClient, Slate, SlateVersion, VersionedSlate};
-use mwc_wallet_util::mwc_core::core::Committed;
-use mwc_wallet_util::mwc_core::core::KernelFeatures;
+use mwc_wallet_util::mwc_core::core::{Committed, KernelFeatures, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_core::libtx::{build, proof, tx_fee};
 use mwc_wallet_util::mwc_crates::rand::rngs::SysRng;
@@ -37,7 +36,6 @@ use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
 use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::mwc_keychain::{BlindSum, BlindingFactor, SwitchCommitmentType};
-use mwc_wallet_util::mwc_util::to_hex;
 use std::collections::HashSet;
 
 /// Buyer API. Bunch of methods that cover buyer action for MWC swap
@@ -63,15 +61,14 @@ pub(crate) struct ValidatedOffer {
 }
 
 impl StaticallyValidatedOffer {
-	/// Hex-encoded commitments of the offer's MWC lock inputs, for cheap set
-	/// comparison against stored trades. Two active trades cannot share lock
-	/// inputs: only one lock transaction can ever confirm.
-	pub(crate) fn lock_input_commitments(&self) -> Result<HashSet<String>, Error> {
-		let mut commits = HashSet::new();
-		for input in self.lock_slate.tx_or_err()?.inputs_committed()? {
-			commits.insert(to_hex(&input?.0));
-		}
-		Ok(commits)
+	/// Active trades cannot share lock inputs. Only one lock transaction can confirm.
+	pub(crate) fn lock_input_commitments(&self) -> Result<HashSet<ValidatedCommitment>, Error> {
+		Ok(self
+			.lock_slate
+			.tx_or_err()?
+			.inputs_committed()
+			.copied()
+			.collect())
 	}
 }
 
@@ -962,8 +959,9 @@ impl BuyApi {
 		swap.add_journal_message("Received a swap offer".to_string());
 
 		Self::build_multisig(secp, keychain, &mut swap, context, offer.multisig)?;
-		Self::sign_lock_slate(context_id, secp, keychain, &mut swap, context)?;
-		Self::sign_refund_slate(context_id, secp, keychain, &mut swap, context)?;
+		let commit = swap.multisig.commit(secp)?;
+		Self::sign_lock_slate(context_id, secp, keychain, &mut swap, context, commit)?;
+		Self::sign_refund_slate(context_id, secp, keychain, &mut swap, context, commit)?;
 		swap.validate_lock_and_refund_slates(context_id, node_client, secp)?;
 
 		Ok(swap)
@@ -1105,6 +1103,7 @@ impl BuyApi {
 		keychain: &K,
 		swap: &mut Swap,
 		context: &Context,
+		commit: ValidatedCommitment,
 	) -> Result<(), Error> {
 		let mut sec_key = Self::lock_tx_secret(secp, keychain, swap, context)?;
 
@@ -1120,7 +1119,7 @@ impl BuyApi {
 		// Add multisig output to slate (with invalid proof)
 		let proof = RangeProof::from_bytes(&[0; secp::constants::MAX_PROOF_SIZE])?;
 
-		tx_add_output(context_id, slate, swap.multisig.commit(secp)?, proof)?;
+		tx_add_output(context_id, slate, commit, proof)?;
 
 		// Sign slate
 		slate.fill_round_1(
@@ -1166,8 +1165,8 @@ impl BuyApi {
 		keychain: &K,
 		swap: &mut Swap,
 		context: &Context,
+		commit: ValidatedCommitment,
 	) -> Result<(), Error> {
-		let commit = swap.multisig.commit(secp)?;
 		let mut sec_key = Self::refund_tx_secret(secp, keychain, swap, context)?;
 
 		// This function should only be called once
@@ -1429,7 +1428,7 @@ impl BuyApi {
 mod tests {
 	use super::*;
 	#[cfg(feature = "test-support")]
-	use mwc_wallet_util::mwc_core::core::{CommitWrapper, Inputs, OutputFeatures};
+	use mwc_wallet_util::mwc_core::core::{Inputs, OutputFeatures};
 	#[cfg(feature = "test-support")]
 	use mwc_wallet_util::mwc_crates::chrono::{TimeZone, Utc};
 	#[cfg(feature = "test-support")]
@@ -1619,7 +1618,7 @@ mod tests {
 		let secp = secp::Secp256k1::with_caps(secp::ContextFlag::Commit)?;
 		let (mut offer, secondary_update) = current_btc_offer()?;
 		let mut refund_slate = offer.refund_slate.into_slate_plain(0, false)?;
-		let unexpected_input = CommitWrapper::from(secp.commit_value(1)?);
+		let unexpected_input = ValidatedCommitment::try_from(secp.commit_value(1)?)?;
 		refund_slate.tx_or_err_mut()?.body.inputs = Inputs::CommitOnly(vec![unexpected_input]);
 		offer.refund_slate =
 			VersionedSlate::into_version_plain(0, &refund_slate, SlateVersion::V3)?;

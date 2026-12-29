@@ -26,7 +26,7 @@
 //! backend instances.
 
 use crate::Error;
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
+use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::Mutex;
 use std::collections::HashMap;
@@ -69,7 +69,7 @@ impl SlateProcessTracker {
 	/// cannot create an unowned reservation.
 	pub(crate) fn reserve_inputs<'a, I>(&self, slate_id: Uuid, commits: I) -> Result<(), Error>
 	where
-		I: IntoIterator<Item = &'a Commitment>,
+		I: IntoIterator<Item = &'a ValidatedCommitment> + Clone,
 	{
 		let owner = self.active.lock().get(&slate_id).cloned().ok_or_else(|| {
 			Error::GenericError(format!(
@@ -109,11 +109,10 @@ impl Drop for SlateProcessGuard {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::types::{input_is_free, TxSession};
+	use crate::types::{is_input_available, TxSession};
 	use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 	use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_wallet_util::mwc_keychain::Identifier;
-	use mwc_wallet_util::mwc_util::ToHex;
 
 	#[test]
 	fn duplicate_is_rejected_until_guard_drops() {
@@ -161,11 +160,13 @@ mod tests {
 		let slate_id = Uuid::new_v4();
 		let guard = tracker.acquire(slate_id).unwrap();
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let commit = secp
+		let commit: ValidatedCommitment = secp
 			.commit(10, SecretKey::from_slice(&secp, &[41; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
 		tracker.reserve_inputs(slate_id, [&commit]).unwrap();
-		assert!(!input_is_free(&commit.to_hex()));
+		assert!(!is_input_available(&commit));
 
 		let mut session = TxSession::new();
 		assert!(session
@@ -173,7 +174,7 @@ mod tests {
 			.is_err());
 
 		drop(guard);
-		assert!(input_is_free(&commit.to_hex()));
+		assert!(is_input_available(&commit));
 		session
 			.set_input_commits(vec![(Identifier::zero(), None, commit, 10)])
 			.unwrap();

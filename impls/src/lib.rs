@@ -39,7 +39,7 @@ pub use crate::adapters::{
 	init_mwcmqs_access_data, lock_mwcmqs_lifecycle, reset_mwcmqs_brocker_if_current,
 	stop_mwcmqs_brocker_if_current,
 };
-pub use crate::backends::{LMDBBackend, wallet_db_exists};
+pub use crate::backends::{LMDBBackend, read_stored_tx, wallet_db_exists};
 pub use crate::client_utils::json_rpc;
 pub use crate::error::Error;
 pub use crate::lifecycle::DefaultLCProvider;

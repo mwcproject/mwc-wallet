@@ -274,8 +274,8 @@ fn slatepack_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwall
 
 	let receive_sp = slate_from_packed(&send_file, &secret_2, &secp)?;
 
-	let receive_sender = receive_sp.get_sender();
-	let receive_slate = receive_sp.to_result_slate();
+	let receive_sender = receive_sp.sender;
+	let receive_slate = receive_sp.slate;
 	assert!(receive_sender.is_some());
 
 	println!("init_send_tx read slate: {:?}", receive_slate);
@@ -336,7 +336,7 @@ fn slatepack_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwall
 		|api, m| {
 			let mut slate = slate_from_packed(&receive_file, &secret_1, &secp)
 				.unwrap()
-				.to_result_slate();
+				.slate;
 
 			println!("receive_tx read slate: {:?}", slate);
 
@@ -449,9 +449,9 @@ fn slatepack_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwall
 		None,
 		|api, m| {
 			let res = slate_from_packed(&send_file, &secret_1, &secp)?;
-			let invoice_sender = res.get_sender();
+			let invoice_sender = res.sender;
 			assert!(invoice_sender.is_some());
-			let invoice_slate = res.to_result_slate();
+			let invoice_slate = res.slate;
 
 			println!("issue_invoice_tx read1 slate: {:?}", invoice_slate);
 			//        let invoice_slate = tmp_slate2.clone();
@@ -491,7 +491,7 @@ fn slatepack_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwall
 		mask2_i.clone(),
 		|api| {
 			// Wallet 2 receives the invoice transaction
-			let slate = slate_from_packed(&receive_file, &secret_2, &secp)?.to_result_slate();
+			let slate = slate_from_packed(&receive_file, &secret_2, &secp)?.slate;
 
 			println!("process_invoice_tx read slate: {:?}", slate);
 			//let slate = tmp_slate.clone();
@@ -560,8 +560,8 @@ fn slatepack_exchange_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwall
 	.unwrap();
 
 	let res = slate_from_packed(&send_file, &secret_2, &secp)?;
-	assert!(res.get_sender().is_some());
-	let receive_slate = res.to_result_slate();
+	assert!(res.sender.is_some());
+	let receive_slate = res.slate;
 	let staged_slate_id = receive_slate.id;
 	mwc_wallet_controller::controller::foreign_single_use(
 		wallet2.clone(),

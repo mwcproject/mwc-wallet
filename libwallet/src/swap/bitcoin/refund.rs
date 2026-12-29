@@ -273,7 +273,8 @@ impl BtcRefundPlan {
 				txid: None,
 				candidate_known: false,
 			};
-			let mut hashes: Vec<_> = batch.attempts.iter().map(|a| a.transaction.txid).collect();
+			let mut hashes: Vec<sha256d::Hash> =
+				batch.attempts.iter().map(|a| a.transaction.txid).collect();
 			if let Some(hash) = batch.legacy_txid {
 				if !hashes.contains(&hash) {
 					hashes.push(hash);
@@ -373,7 +374,7 @@ impl BtcRefundPlan {
 	}
 
 	pub(super) fn available(&self, unspent: &[Output], tip: u64) -> Result<Vec<Output>, Error> {
-		let by_outpoint: std::collections::HashMap<_, _> =
+		let by_outpoint: std::collections::HashMap<OutPoint, &Output> =
 			unspent.iter().map(|o| (o.out_point, o)).collect();
 		let mut available = Vec::new();
 		for saved in &self.pending {
@@ -734,7 +735,7 @@ pub(super) fn build_batch(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bitcoin::blockdata::script::Instruction;
+	use bitcoin::blockdata::script::{Error as ScriptError, Instruction};
 	use mwc_wallet_util::mwc_crates::secp::{ContextFlag, EcdsaSignature};
 
 	#[test]
@@ -805,7 +806,7 @@ mod tests {
 			mwc_wallet_util::mwc_bch::network::Network::Testnet,
 		)
 		.unwrap();
-		let inputs: Vec<_> = (0..4)
+		let inputs: Vec<Output> = (0..4)
 			.map(|index| Output {
 				out_point: OutPoint::new(Txid::from_byte_array([3; 32]), index),
 				value: 100_000 + u64::from(index),
@@ -848,7 +849,7 @@ mod tests {
 			let pushes = tx.input[index]
 				.script_sig
 				.instructions_minimal()
-				.collect::<Result<Vec<_>, _>>()
+				.collect::<Result<Vec<Instruction>, ScriptError>>()
 				.unwrap();
 			let signature = match pushes[0] {
 				Instruction::PushBytes(bytes) => bytes,

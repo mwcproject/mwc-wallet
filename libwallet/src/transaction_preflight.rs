@@ -65,7 +65,7 @@ pub fn require_preflight(
 		}
 		// Keep each check name and reason verbatim so callers can identify every failure.
 		// A UI can shorten the message when displaying it.
-		let rejected: Vec<_> = response
+		let rejected: Vec<String> = response
 			.transactions
 			.iter()
 			.enumerate()

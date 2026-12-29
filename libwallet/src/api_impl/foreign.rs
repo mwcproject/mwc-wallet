@@ -18,7 +18,6 @@
 use crate::api_impl::owner::check_ttl;
 use crate::internal::selection;
 use crate::internal::{tx, updater};
-use crate::proof::crypto::Hex;
 use crate::proof::proofaddress;
 use crate::proof::proofaddress::ProofAddressType;
 use crate::proof::proofaddress::ProvableAddress;
@@ -33,7 +32,7 @@ use crate::{
 };
 #[cfg(feature = "swaps")]
 use crate::{WalletInst, WalletLCProvider};
-use mwc_wallet_util::mwc_core::core::amount_to_hr_string;
+use mwc_wallet_util::mwc_core::core::{amount_to_hr_string, ValidatedCommitment};
 use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::log::{debug, info};
@@ -43,7 +42,7 @@ use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::mwc_keychain::Identifier;
 use mwc_wallet_util::mwc_keychain::Keychain;
-use mwc_wallet_util::mwc_util::OnionV3Address;
+use mwc_wallet_util::mwc_util::{OnionV3Address, ToHex};
 #[cfg(feature = "swaps")]
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::RecursiveRwLock;
@@ -338,9 +337,9 @@ where
 			let offset_skey = slate_offset.secret_key(&secp)?;
 			let offset_pubkey = PublicKey::from_secret_key(&secp, &offset_skey)?;
 			let offset_commit = Commitment::from_pubkey(&secp, &offset_pubkey)?;
-			if offset == offset_commit {
+			if offset.commitment() == offset_commit {
 				return Err(Error::TransactionWithSameOffsetAlreadyReceived(
-					offset_commit.to_hex(secp)?,
+					offset.to_hex(),
 				));
 			}
 		}
@@ -692,12 +691,12 @@ where
 		.output_ids
 		.iter()
 		.map(|(id, _, value)| w.calc_commit(secp, keychain_mask, *value, id))
-		.collect::<Result<Vec<_>, _>>()?;
+		.collect::<Result<Vec<ValidatedCommitment>, Error>>()?;
 	let mut credited = entry.output_commits.clone();
 	// Sorting permits reordering while still detecting missing, extra or
 	// repeated commitments. The credit must also belong to the issuing account.
-	expected.sort_unstable();
-	credited.sort_unstable();
+	expected.sort_unstable_by_key(|c| c.commitment());
+	credited.sort_unstable_by_key(|c| c.commitment());
 	if entry.parent_key_id != context.parent_key_id || credited != expected {
 		return Err(Error::SlateValidation(
 			"Invoice receive entry does not match the issuer context".to_owned(),
@@ -860,18 +859,14 @@ where
 	)
 	.map_err(|e| Error::SlatepackDecodeError(format!("Unable to build key to decrypt, {}", e)))?;
 	let sp = encrypted_slate.into_slatepack(w.get_context_id(), &sec_key, secp)?;
-	let sender = sp.get_sender();
-	let recipient = sp.get_recipient();
 	if require_local_recipient {
 		validate_slatepack_receive_direction(
-			sender.as_ref(),
-			recipient.as_ref(),
+			sp.sender.as_ref(),
+			sp.recipient.as_ref(),
 			&sec_key.verifying_key(),
 		)?;
 	}
-	let content = sp.get_content();
-	let slate = sp.to_result_slate();
-	Ok((slate, content, sender, recipient))
+	Ok((sp.slate, sp.content, sp.sender, sp.recipient))
 }
 
 /// Utility method to conver Slate into the Versioned Slate.

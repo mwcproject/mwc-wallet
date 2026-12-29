@@ -15,9 +15,10 @@
 use mwc_wallet_libwallet::Error;
 use mwc_wallet_libwallet::ser;
 use mwc_wallet_libwallet::{ParticipantMessages, TxLogEntry, TxLogEntryType, VersionedSlate};
+use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
 use mwc_wallet_util::mwc_core::libtx::secp_ser;
 use mwc_wallet_util::mwc_crates::base64;
-use mwc_wallet_util::mwc_crates::base64::Engine as _;
+use mwc_wallet_util::mwc_crates::base64::Engine;
 use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::serde_json;
@@ -26,7 +27,6 @@ use mwc_wallet_util::mwc_keychain::Identifier;
 use mwc_wallet_libwallet::slatepack::SlatePurpose;
 use mwc_wallet_libwallet::types::option_duration_as_secs;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-use mwc_wallet_util::mwc_crates::secp::pedersen;
 use mwc_wallet_util::mwc_util::{ToHex, from_hex};
 
 use mwc_wallet_libwallet::proof::proofaddress::ProvableAddress;
@@ -419,8 +419,7 @@ impl EncryptionErrorResponse {
 	}
 }
 
-/// TxLogEntry has commits  as pedersen::Commitment.  It is not user friendly,
-/// And we can't change TxLogEntry because of relased version. We can only convert for API
+/// API transaction logs expose input and output commitments as hex strings.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(crate = "serde")]
 pub struct TxLogEntryAPI {
@@ -465,12 +464,10 @@ pub struct TxLogEntryAPI {
 	pub messages: Option<ParticipantMessages>,
 	#[serde(default)]
 	pub stored_tx: Option<String>,
-	#[serde(with = "secp_ser::option_commitment_serde")]
 	#[serde(default)]
-	pub kernel_excess: Option<pedersen::Commitment>,
-	#[serde(with = "secp_ser::option_commitment_serde")]
+	pub kernel_excess: Option<ValidatedCommitment>,
 	#[serde(default)]
-	pub kernel_offset: Option<pedersen::Commitment>,
+	pub kernel_offset: Option<ValidatedCommitment>,
 	#[serde(default)]
 	pub kernel_lookup_min_height: Option<u64>,
 	#[serde(default)]
@@ -506,8 +503,8 @@ impl TxLogEntryAPI {
 			kernel_excess: tle.kernel_excess.clone(),
 			kernel_offset: tle.kernel_offset.clone(),
 			kernel_lookup_min_height: tle.kernel_lookup_min_height.clone(),
-			input_commits: tle.input_commits.iter().map(|c| c.0.to_hex()).collect(),
-			output_commits: tle.output_commits.iter().map(|c| c.0.to_hex()).collect(),
+			input_commits: tle.input_commits.iter().map(ToHex::to_hex).collect(),
+			output_commits: tle.output_commits.iter().map(ToHex::to_hex).collect(),
 			reverted_after: tle.reverted_after.clone(),
 		}
 	}

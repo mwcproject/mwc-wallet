@@ -22,7 +22,7 @@ use common::{clean_output_dir, create_wallet_proxy, setup};
 use mwc_wallet_controller::Error;
 use mwc_wallet_impls::test_framework::*;
 use mwc_wallet_impls::{DefaultLCProvider, PathToSlatePutter, SlatePutter};
-use mwc_wallet_libwallet::WalletInst;
+use mwc_wallet_libwallet::{OutputData, WalletInst};
 use mwc_wallet_libwallet::api_impl::types::InitTxArgs;
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_chain;
@@ -394,7 +394,7 @@ fn revert_reconfirm_impl(test_dir: &'static str) -> Result<(), Error> {
 	// original position so reconfirmation can verify the old key is archived.
 	let reverted_output = {
 		wallet_inst!(wallet2, w);
-		let mut outputs = w.iter()?.collect::<Vec<_>>();
+		let mut outputs = w.iter()?.collect::<Vec<OutputData>>();
 		assert_eq!(outputs.len(), 1);
 		let output = outputs.pop().unwrap();
 		assert_eq!(output.status, mwc_wallet_libwallet::OutputStatus::Reverted);
@@ -434,7 +434,7 @@ fn revert_reconfirm_impl(test_dir: &'static str) -> Result<(), Error> {
 	// remains active; its old Reverted record is retained exclusively as history.
 	{
 		wallet_inst!(wallet2, w);
-		let outputs = w.iter()?.collect::<Vec<_>>();
+		let outputs = w.iter()?.collect::<Vec<OutputData>>();
 		assert_eq!(outputs.len(), 1);
 		assert_eq!(outputs[0].commit, reverted_output.commit);
 		assert_eq!(outputs[0].value, reverted_output.value);
@@ -444,7 +444,7 @@ fn revert_reconfirm_impl(test_dir: &'static str) -> Result<(), Error> {
 		assert!(w
 			.get(&reverted_output.key_id, &reverted_output.mmr_index)
 			.is_err());
-		let archived = w.archive_iter()?.collect::<Vec<_>>();
+		let archived = w.archive_iter()?.collect::<Vec<OutputData>>();
 		assert_eq!(archived, vec![reverted_output]);
 	}
 

@@ -1451,7 +1451,7 @@ pub fn run_doctest_foreign(
 			.unwrap()
 			.into_slatepack(0, &w1_tor_secret, &secp)
 			.unwrap()
-			.to_result_slate();
+			.slate;
 		}
 		{
 			wallet_lock_test!(wallet1.clone(), w1);

@@ -34,11 +34,10 @@ use mwc_wallet_util::mwc_api::BlockPrintable;
 use mwc_wallet_util::mwc_chain;
 use mwc_wallet_util::mwc_chain::Chain;
 use mwc_wallet_util::mwc_core;
-use mwc_wallet_util::mwc_core::core::{Output, Transaction, TxKernel};
+use mwc_wallet_util::mwc_core::core::{Output, Transaction, TxKernel, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::{consensus, global, pow};
 use mwc_wallet_util::mwc_crates::chrono::Duration;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen;
 use mwc_wallet_util::mwc_crates::secp::s2c::Opening;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_keychain::Keychain;
@@ -56,14 +55,14 @@ pub use self::{
 /// Get an output from the chain locally and present it back as an API output
 fn get_output_local(
 	chain: &Chain,
-	commit: pedersen::Commitment,
+	commit: &ValidatedCommitment,
 ) -> Result<Option<mwc_api::ApiOutput>, mwc_chain::Error> {
 	let Some((output, pos)) = chain.get_unspent(commit)? else {
 		return Ok(None);
 	};
 
 	Ok(Some(mwc_api::ApiOutput::new(
-		&output.commitment(),
+		output.commit,
 		pos.height,
 		pos.pos,
 	)))
@@ -71,13 +70,13 @@ fn get_output_local(
 
 /// Get a kernel from the chain locally
 fn get_kernel_local(
-	chain: Arc<Chain>,
-	excess: &pedersen::Commitment,
+	chain: &Chain,
+	excess: &ValidatedCommitment,
 	min_height: Option<u64>,
 	max_height: Option<u64>,
 ) -> Option<mwc_api::LocatedTxKernel> {
 	chain
-		.get_kernel_height(&excess, min_height, max_height)
+		.get_kernel_height(excess, min_height, max_height)
 		// Intentional test-framework fail-fast: a chain lookup error means the test
 		// setup or local chain state is invalid and must not be reported as "not found".
 		// Production node handlers propagate this Result instead.

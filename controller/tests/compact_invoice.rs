@@ -50,7 +50,7 @@ fn slatepack_round_trip(
 		false,
 		secp,
 	)?;
-	Ok(Slatepacker::decrypt_slatepack(0, packed.as_bytes(), secret, secp)?.to_result_slate())
+	Ok(Slatepacker::decrypt_slatepack(0, packed.as_bytes(), secret, secp)?.slate)
 }
 
 fn compact_self_invoice(
@@ -148,7 +148,7 @@ fn compact_self_invoice(
 				.iter()
 				.find(|tx| tx.tx_type == TxLogEntryType::TxSent)
 				.unwrap();
-			let issuer_commit = original_output.unwrap().commitment();
+			let issuer_commit = original_output.unwrap().identifier.commit;
 			assert!(received.output_commits.contains(&issuer_commit));
 			assert!(!sent.output_commits.contains(&issuer_commit));
 			let (_, _, outputs) = api.retrieve_outputs(m, true, false, Some(received.id))?;

@@ -52,7 +52,7 @@ use mwc_wallet_libwallet::{
 	WalletBackend, WalletOutputBatch,
 };
 use mwc_wallet_util::file::replace_owner_only_file_with;
-use mwc_wallet_util::mwc_core::core::Transaction;
+use mwc_wallet_util::mwc_core::core::{Transaction, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::ser;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_crates::secp::constants::SECRET_KEY_SIZE;
@@ -68,7 +68,6 @@ use mwc_wallet_util::mwc_util::ToHex;
 use mwc_wallet_libwallet::step_rng::StepRng;
 use mwc_wallet_util::mwc_core::ser::NetworkReadable;
 use mwc_wallet_util::mwc_crates::log::{debug, error};
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 
 pub const DB_DIR: &str = "db";
 pub const TX_SAVE_DIR: &str = "saved_txs";
@@ -395,13 +394,10 @@ fn output_db_key(prefix: u8, output: &OutputData) -> Result<Vec<u8>, Error> {
 	}
 }
 
-// Decode the established wallet formats without trying to enrich commitment-only
-// inputs. A stored transaction must remain readable offline and after its inputs
-// have been spent; at that point a node UTXO lookup cannot provide their features.
-// The core commitment-only form is sufficient for direct reposting. Only callers
-// that export it through the legacy TransactionV3 schema need a documented Plain
-// placeholder for that schema's mandatory feature field.
-fn read_stored_tx(mut tx_file: File, context_id: u32) -> Result<Transaction, Error> {
+/// Read a hex-encoded wallet transaction, including legacy protocol versions.
+/// Preserve commitment-only inputs so spent transactions can be read offline.
+/// Callers exporting to TransactionV3 supply the mandatory legacy feature field.
+pub fn read_stored_tx(mut tx_file: File, context_id: u32) -> Result<Transaction, Error> {
 	let mut content = String::new();
 	tx_file.read_to_string(&mut content)?;
 	let tx_bin = mwc_util::from_hex(&content).map_err(|e| {
@@ -636,7 +632,7 @@ where
 			ser::deserialize_network_strict(&mut v, protocol_version, self.context_id, true)
 				.map_err(From::from)
 		});
-		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
+		let values = prefix_iter?.collect::<Result<Vec<T>, mwc_store::Error>>()?;
 		Ok(Box::new(values.into_iter()))
 	}
 
@@ -817,13 +813,14 @@ where
 		keychain_mask: Option<&SecretKey>,
 		amount: u64,
 		id: &Identifier,
-	) -> Result<Commitment, Error> {
-		Ok(self.keychain(secp, keychain_mask)?.commit(
+	) -> Result<ValidatedCommitment, Error> {
+		let commit = self.keychain(secp, keychain_mask)?.commit(
 			secp,
 			amount,
-			&id,
+			id,
 			SwitchCommitmentType::Regular,
-		)?)
+		)?;
+		Ok(ValidatedCommitment::new(secp, commit)?)
 	}
 
 	/// Set parent path by account name
@@ -929,7 +926,7 @@ where
 				ser::deserialize_network_strict(&mut v, protocol_version, self.context_id, true)
 				.map_err(From::from)
 			});
-		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
+		let values = prefix_iter?.collect::<Result<Vec<AcctPathMapping>, mwc_store::Error>>()?;
 		Ok(Box::new(values.into_iter()))
 	}
 
@@ -1121,7 +1118,7 @@ where
 					.map_err(mwc_store::Error::from)
 			})?
 			.map(|o| o.map(|(_, block)| block))
-			.collect::<Result<Vec<_>, _>>()?;
+			.collect::<Result<Vec<ScannedBlockInfo>, mwc_store::Error>>()?;
 
 		blocks.sort_by(|a, b| b.height.cmp(&a.height));
 
@@ -1225,7 +1222,7 @@ where
 			ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)
 				.map_err(From::from)
 		});
-		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
+		let values = prefix_iter?.collect::<Result<Vec<T>, mwc_store::Error>>()?;
 		Ok(Box::new(values.into_iter()))
 	}
 
@@ -1242,7 +1239,7 @@ where
 					.map(|value| (key.to_vec(), value))
 					.map_err(mwc_store::Error::from)
 			})?
-			.collect::<Result<Vec<_>, _>>()?;
+			.collect::<Result<Vec<(Vec<u8>, T)>, mwc_store::Error>>()?;
 		Ok(values)
 	}
 
@@ -1571,7 +1568,7 @@ where
 					.map_err(mwc_store::Error::from)
 			})?
 			.map(|o| o.map(|(_, block)| block.height))
-			.collect::<Result<Vec<_>, _>>()?;
+			.collect::<Result<Vec<u64>, mwc_store::Error>>()?;
 
 		for h in &heights {
 			if *h >= first_scanned_block_height {
@@ -1898,7 +1895,7 @@ where
 			ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)
 				.map_err(From::from)
 		});
-		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
+		let values = prefix_iter?.collect::<Result<Vec<AcctPathMapping>, mwc_store::Error>>()?;
 		Ok(Box::new(values.into_iter()))
 	}
 
@@ -2001,7 +1998,7 @@ where
 			let context = ser::deserialize_network_strict(&mut v, protocol_version, context_id, true)?;
 			Ok((slate_id, context))
 		});
-		let values = prefix_iter?.collect::<Result<Vec<_>, _>>()?;
+		let values = prefix_iter?.collect::<Result<Vec<(Vec<u8>, Context)>, mwc_store::Error>>()?;
 		Ok(Box::new(values.into_iter()))
 	}
 
@@ -2291,8 +2288,8 @@ mod tests {
 				let mut entry = TxLogEntry::new(parent.clone(), TxLogEntryType::TxReceived, id);
 				entry.tx_slate_id = Some(Uuid::new_v4());
 				entry.amount_credited = 42;
-				entry.kernel_excess = Some(secp.commit_value(1)?);
-				entry.output_commits = vec![secp.commit_value(2)?];
+				entry.kernel_excess = Some(secp.commit_value(1)?.try_into()?);
+				entry.output_commits = vec![secp.commit_value(2)?.try_into()?];
 				let mut legacy = serde_json::to_value(&entry).unwrap();
 				expected.push(legacy.clone());
 				legacy["kernel_offset"] = Value::String(
@@ -2312,14 +2309,14 @@ mod tests {
 
 		// Scans use both backend iterators and batch iterators. Neither may
 		// reject or silently drop a historical record with a zero offset.
-		let entries: Vec<_> = wallet
+		let entries: Vec<Value> = wallet
 			.tx_log_iter()?
 			.chain(wallet.tx_log_archive_iter()?)
 			.map(|entry| serde_json::to_value(entry).unwrap())
 			.collect();
 		assert_eq!(entries, expected);
 		let batch = wallet.batch_no_mask()?;
-		let entries: Vec<_> = batch
+		let entries: Vec<Value> = batch
 			.tx_log_iter()?
 			.chain(batch.tx_log_archive_iter()?)
 			.map(|entry| serde_json::to_value(entry).unwrap())
@@ -3200,7 +3197,7 @@ mod tests {
 		assert_eq!(migrated_live.root_key_id, canonical_parent);
 		assert!(wallet.get(&legacy_key, &Some(1)).is_err());
 
-		let archived = wallet.archive_iter()?.collect::<Vec<_>>();
+		let archived = wallet.archive_iter()?.collect::<Vec<OutputData>>();
 		assert_eq!(archived.len(), 1);
 		assert_eq!(archived[0].key_id, canonical_key);
 		assert_eq!(archived[0].root_key_id, canonical_parent);

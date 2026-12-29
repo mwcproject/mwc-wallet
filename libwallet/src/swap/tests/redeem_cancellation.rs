@@ -32,16 +32,7 @@ impl Fixture {
 		swap.posted_redeem = None;
 		swap::set_testing_cur_time(swap.started.timestamp());
 		let node = TestNodeClient::new(300_000);
-		for input in swap
-			.redeem_slate
-			.slate
-			.tx_or_err()
-			.unwrap()
-			.inputs_committed()
-			.unwrap()
-		{
-			node.push_output(input.unwrap());
-		}
+		node.fund_inputs(swap.redeem_slate.slate.tx_or_err().unwrap());
 		let confirmations = SwapTransactionsConfirmations {
 			mwc_observed: true,
 			secondary_observed: true,

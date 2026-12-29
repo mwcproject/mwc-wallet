@@ -55,7 +55,9 @@ use crate::proof::proofaddress::ProvableAddress;
 use crate::step_rng::StepRng;
 use crate::{SlateVersion, Slatepacker, CURRENT_SLATE_VERSION};
 use mwc_wallet_util::mwc_core::core::FeeFields;
-use mwc_wallet_util::mwc_core::core::{Inputs, NRDRelativeHeight, OutputIdentifier};
+use mwc_wallet_util::mwc_core::core::{
+	Inputs, NRDRelativeHeight, OutputIdentifier, ValidatedCommitment,
+};
 use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_crates::log::{debug, error, info};
 use mwc_wallet_util::mwc_crates::rand::{rngs::SysRng, TryRng};
@@ -1520,7 +1522,10 @@ impl Slate {
 					"Complete preflight requires all participants and one kernel".into(),
 				));
 			}
-			let excess = Commitment::from_pubkey(secp, &self.pub_blind_sum(secp)?)?;
+			let excess = ValidatedCommitment::new(
+				secp,
+				Commitment::from_pubkey(secp, &self.pub_blind_sum(secp)?)?,
+			)?;
 			if request.kernels[0].excess != Some(excess) {
 				// An unfinished peer kernel is only a placeholder. Its stored excess
 				// and signature hash do not identify the negotiated transaction.
@@ -1745,9 +1750,8 @@ impl Slate {
 		Ok(())
 	}
 
-	/// Checks the fees in the transaction in the given slate are valid
-	fn check_fees(&self, context_id: u32) -> Result<(), Error> {
-		let tx = self.tx_or_err()?;
+	/// Check the transaction fee against its weight and this slate's payment amount.
+	fn check_fees(&self, context_id: u32, tx: &Transaction) -> Result<(), Error> {
 		// double check the fee amount included in the partial tx
 		// we don't necessarily want to just trust the sender
 		// we could just overwrite the fee here (but we won't) due to the sig
@@ -1869,8 +1873,8 @@ impl Slate {
 		}
 
 		self.validate_transaction_read(context_id)?;
-		self.check_fees(context_id)?;
 		let tx = self.tx_or_err()?;
+		self.check_fees(context_id, tx)?;
 		if tx.kernels().len() != 1 {
 			return Err(Error::SlateValidation(format!(
 				"Slate::validate_before_signing, expected exactly one transaction kernel, kernel_count={}",
@@ -1893,7 +1897,8 @@ impl Slate {
 		// The aggregate participant key must be the actual transaction excess.
 		// Check this through the consensus kernel-sum equation before signing.
 		let mut preflight_kernel = kernel;
-		preflight_kernel.excess = Commitment::from_pubkey(secp, &self.pub_blind_sum(secp)?)?;
+		let excess = Commitment::from_pubkey(secp, &self.pub_blind_sum(secp)?)?;
+		preflight_kernel.excess = Some(ValidatedCommitment::new(secp, excess)?);
 		let mut preflight_tx = tx.clone().replace_kernel(preflight_kernel);
 		if compact_invoice_output_omitted {
 			let issuer = self
@@ -1914,32 +1919,25 @@ impl Slate {
 			// proof is never verified or returned; the real compact proof is absent.
 			preflight_tx = preflight_tx.with_output(
 				context_id,
-				Output::new(OutputFeatures::Plain, issuer_output_sum, RangeProof::zero()),
+				Output::new(
+					OutputFeatures::Plain,
+					ValidatedCommitment::new(secp, issuer_output_sum)?,
+					RangeProof::zero(),
+				),
 			)?;
 			// Include the reconstructed aggregate output in the weight and minimum
 			// fee checks as well as the balance equation.
 			preflight_tx.validate_read(context_id)?;
-			let mut preflight_slate = self.clone();
-			preflight_slate.tx = Some(preflight_tx.clone());
-			preflight_slate.check_fees(context_id)?;
+			self.check_fees(context_id, &preflight_tx)?;
 		}
-		preflight_tx.verify_kernel_sums(
-			preflight_tx.overage()?,
-			preflight_tx.offset.clone(),
-			secp,
-		)?;
+		preflight_tx.verify_kernel_sums(preflight_tx.overage()?, &preflight_tx.offset, secp)?;
 
 		// Full transaction validation after signing performs the same expensive
 		// proof check. Doing it here prevents an invalid proof from pinning the
 		// nonce to an otherwise valid aggregate signing challenge.
 		if !tx.outputs().is_empty() {
-			let commits = tx
-				.outputs()
-				.iter()
-				.map(Output::commitment)
-				.collect::<Vec<_>>();
-			let proofs = tx.outputs().iter().map(Output::proof).collect::<Vec<_>>();
-			Output::batch_verify_proofs(&commits, &proofs, secp)?;
+			let proofs = tx.outputs().iter().map(|output| output.proof).collect();
+			Output::batch_verify_proofs(tx.outputs_committed(), proofs, secp)?;
 		}
 
 		Ok(())
@@ -2043,29 +2041,29 @@ impl Slate {
 	}
 
 	/// return the final excess
-	pub fn calc_excess(&self, secp: &Secp256k1) -> Result<Commitment, Error> {
-		if self.compact_slate {
+	pub fn calc_excess(&self, secp: &Secp256k1) -> Result<ValidatedCommitment, Error> {
+		let excess = if self.compact_slate {
 			let sum = self.pub_blind_sum(secp)?;
-			Ok(Commitment::from_pubkey(secp, &sum)?)
+			Commitment::from_pubkey(secp, &sum)?
 		} else {
 			// Legacy method
-			let tx = self.tx_or_err()?.clone();
-			let kernel_offset = tx.offset.clone();
-			let mut output_commits = tx.outputs_committed()?.collect::<Result<Vec<_>, _>>()?;
-			output_commits.push(secp.commit_value(tx.fee()?)?);
-			let input_commits = tx.inputs_committed()?.collect::<Result<Vec<_>, _>>()?;
-			let tx_excess = secp.commit_sum(output_commits, input_commits)?;
+			let tx = self.tx_or_err()?;
+			let mut outputs: Vec<Commitment> =
+				tx.outputs_committed().map(|c| c.commitment()).collect();
+			outputs.push(secp.commit_value(tx.fee()?)?);
+			let inputs = tx.inputs_committed().map(|c| c.commitment()).collect();
+			let tx_excess = secp.commit_sum(outputs, inputs)?;
 
-			// subtract the kernel_excess (built from kernel_offset)
-			if kernel_offset == BlindingFactor::zero() {
-				Ok(tx_excess)
+			if tx.offset == BlindingFactor::zero() {
+				tx_excess
 			} else {
-				let offset_skey = kernel_offset.secret_key(secp)?;
+				let offset_skey = tx.offset.secret_key(secp)?;
 				let offset_pubkey = PublicKey::from_secret_key(secp, &offset_skey)?;
 				let offset_excess = Commitment::from_pubkey(secp, &offset_pubkey)?;
-				Ok(secp.commit_sum(vec![tx_excess], vec![offset_excess])?)
+				secp.commit_sum(vec![tx_excess], vec![offset_excess])?
 			}
-		}
+		};
+		Ok(ValidatedCommitment::new(secp, excess)?)
 	}
 
 	/// builds a final transaction after the aggregated sig exchange
@@ -2075,13 +2073,12 @@ impl Slate {
 		secp: &mut Secp256k1,
 		final_sig: &secp::AggSigSignature,
 	) -> Result<(), Error> {
-		self.check_fees(context_id)?;
+		let final_tx = self.tx_or_err()?;
+		self.check_fees(context_id, final_tx)?;
 		// build the final excess based on final tx and offset
 		let final_excess = self.calc_excess(secp)?;
 
 		debug!("Final Tx excess: {:?}", final_excess);
-
-		let final_tx = self.tx_or_err()?;
 
 		// update the tx kernel to reflect the offset excess and sig
 		if final_tx.kernels().len() != 1 {
@@ -2095,7 +2092,7 @@ impl Slate {
 				"Slate::finalize_transaction, transaction kernel is missing".to_string(),
 			)
 		})?;
-		kernel.excess = final_excess;
+		kernel.excess = Some(final_excess);
 		kernel.excess_sig = final_sig.clone();
 
 		let final_tx = final_tx.clone().replace_kernel(kernel);
@@ -2147,31 +2144,19 @@ impl<'de> Deserialize<'de> for SlateCtx {
 	where
 		D: Deserializer<'de>,
 	{
-		let s = VersionedSlate::deserialize(deserializer)?;
-		// Swaps are not using the slatepacks.
-
-		match s {
-			VersionedSlate::SP(_) => {
-				return Err(serde::de::Error::custom("Slate is encrypted".to_string()));
-			}
-			VersionedSlate::V3(s) => Ok(SlateCtx {
-				network_name: s.network_type.clone(),
-				slate: s
-					.clone()
-					.to_slate(None, true)
-					.map_err(|e| serde::de::Error::custom(format!("Slate parsing error, {}", e)))?,
-			}),
-			VersionedSlate::V2(s) => {
-				let s = SlateV3::from(s.clone());
-
-				Ok(SlateCtx {
-					network_name: s.network_type.clone(),
-					slate: s.to_slate(None, false).map_err(|e| {
-						serde::de::Error::custom(format!("Slate parsing error, {}", e))
-					})?,
-				})
-			}
-		}
+		let (mut slate, fix_kernel) = match VersionedSlate::deserialize(deserializer)? {
+			VersionedSlate::SP(_) => return Err(serde::de::Error::custom("Slate is encrypted")),
+			VersionedSlate::V3(s) => (s, true),
+			VersionedSlate::V2(s) => (SlateV3::from(s), false),
+		};
+		let network_name = slate.network_type.take();
+		let slate = slate
+			.to_slate(None, fix_kernel)
+			.map_err(|e| serde::de::Error::custom(format!("Slate parsing error, {}", e)))?;
+		Ok(SlateCtx {
+			slate,
+			network_name,
+		})
 	}
 }
 
@@ -2199,6 +2184,12 @@ impl SlateVersionProbe {
 // Current slate version to versioned conversions
 impl From<&SlateCtx> for SlateV3 {
 	fn from(slate_with_ctx: &SlateCtx) -> SlateV3 {
+		Self::from_slate(&slate_with_ctx.slate, slate_with_ctx.network_name.clone())
+	}
+}
+
+impl SlateV3 {
+	pub(crate) fn from_slate(slate: &Slate, network_type: Option<String>) -> Self {
 		let Slate {
 			compact_slate,
 			num_participants,
@@ -2214,7 +2205,7 @@ impl From<&SlateCtx> for SlateV3 {
 			payment_proof,
 			offset: tx_offset,
 			kernel_features,
-		} = &slate_with_ctx.slate;
+		} = slate;
 		let num_participants = *num_participants;
 		let id = *id;
 		let amount = *amount;
@@ -2250,7 +2241,7 @@ impl From<&SlateCtx> for SlateV3 {
 			lock_height,
 			ttl_cutoff_height,
 			coin_type: Some("mwc".to_string()),
-			network_type: slate_with_ctx.network_name.clone(),
+			network_type,
 			participant_data,
 			version_info,
 			payment_proof,
@@ -2360,7 +2351,7 @@ impl From<&TransactionBody> for TransactionBodyV3 {
 				// the original core Transaction and bypasses this conversion.
 				map_vec!(commits, |commit| InputV3 {
 					features: OutputFeatures::Plain,
-					commit: commit.commitment(),
+					commit: *commit,
 				})
 			}
 			Inputs::FeaturesAndCommit(inputs) => map_vec!(inputs, |inp| InputV3 {
@@ -2566,11 +2557,13 @@ impl TryFrom<&TxKernelV3> for TxKernel {
 				relative_height: NRDRelativeHeight::new(lock_height)?,
 			},
 		};
-		Ok(TxKernel {
+		let kernel = TxKernel {
 			features,
 			excess: kernel.excess,
 			excess_sig: kernel.excess_sig,
-		})
+		};
+		kernel.validate_excess()?;
+		Ok(kernel)
 	}
 }
 
@@ -2586,7 +2579,6 @@ pub enum CompatKernelFeatures {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use mwc_wallet_util::mwc_core::core::transaction::CommitWrapper;
 	use mwc_wallet_util::mwc_core::core::transaction::OutputFeatures;
 	use mwc_wallet_util::mwc_keychain::Identifier;
 
@@ -3657,7 +3649,7 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let secp = test_secp();
 		let mut slate = Slate::blank(2, false).unwrap();
-		let input = CommitWrapper::from(test_commitment(&secp, 10, 41));
+		let input = ValidatedCommitment::try_from(test_commitment(&secp, 10, 41)).unwrap();
 		let input_count = usize::try_from(global::max_tx_weight(0) + 1).unwrap();
 		slate.tx_or_err_mut().unwrap().body.inputs =
 			Inputs::CommitOnly(vec![input; input_count]);
@@ -3676,9 +3668,9 @@ mod tests {
 		global::set_local_nrd_enabled(false);
 		let secp = test_secp();
 		let mut slate = Slate::blank(2, false).unwrap();
-		let commit = test_commitment(&secp, 10, 41);
+		let commit = ValidatedCommitment::new(&secp, test_commitment(&secp, 10, 41)).unwrap();
 		let tx = slate.tx_or_err_mut().unwrap();
-		tx.body.inputs = Inputs::CommitOnly(vec![CommitWrapper::from(commit)]);
+		tx.body.inputs = Inputs::CommitOnly(vec![commit]);
 		tx.body.outputs.push(Output {
 			identifier: OutputIdentifier {
 				features: OutputFeatures::Plain,
@@ -3698,9 +3690,9 @@ mod tests {
 	#[test]
 	fn v3_conversion_uses_plain_for_commitment_only_inputs() {
 		let secp = test_secp();
-		let commit = test_commitment(&secp, 11, 42);
+		let commit = ValidatedCommitment::new(&secp, test_commitment(&secp, 11, 42)).unwrap();
 		let mut tx = Transaction::empty();
-		tx.body.inputs = Inputs::CommitOnly(vec![CommitWrapper::from(commit)]);
+		tx.body.inputs = Inputs::CommitOnly(vec![commit]);
 
 		let versioned = TransactionV3::from(&tx);
 		assert_eq!(versioned.body.inputs.len(), 1);
@@ -3715,11 +3707,16 @@ mod tests {
 		let mut tx = Transaction::empty();
 		tx.body.inputs = Inputs::FeaturesAndCommit(vec![Input {
 			features: OutputFeatures::Coinbase,
-			commit,
+			commit: commit.try_into().unwrap(),
 		}]);
 
 		let encoded = serde_json::to_value(TransactionV3::from(&tx)).unwrap();
-		assert!(encoded["body"]["inputs"][0].is_object());
+		assert_eq!(encoded["body"]["inputs"][0]["commit"], commit.to_hex());
+		let mut invalid = encoded.clone();
+		invalid["body"]["inputs"][0]["commit"] = "00"
+			.repeat(secp::constants::PEDERSEN_COMMITMENT_SIZE)
+			.into();
+		assert!(serde_json::from_value::<TransactionV3>(invalid).is_err());
 
 		let versioned: TransactionV3 = serde_json::from_value(encoded).unwrap();
 		let restored = Transaction::try_from(versioned).unwrap();
@@ -3727,7 +3724,7 @@ mod tests {
 			Inputs::FeaturesAndCommit(inputs) => {
 				assert_eq!(inputs.len(), 1);
 				assert_eq!(inputs[0].features, OutputFeatures::Coinbase);
-				assert_eq!(inputs[0].commit, commit);
+				assert_eq!(inputs[0].commitment(), commit);
 			}
 			Inputs::CommitOnly(_) => panic!("full input lost its output features"),
 		}

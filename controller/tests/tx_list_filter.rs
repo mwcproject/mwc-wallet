@@ -462,9 +462,9 @@ fn last_four_days_includes_recent_cancelled_transactions() -> Result<(), mwc_wal
 			result
 		})?;
 		assert!(request_rx.lock().try_recv().is_err());
-		Ok::<_, mwc_wallet_libwallet::Error>(txs)
+		Ok::<Vec<TxLogEntry>, mwc_wallet_libwallet::Error>(txs)
 	};
-	let ids = |txs: Vec<TxLogEntry>| txs.into_iter().map(|tx| tx.id).collect::<Vec<_>>();
+	let ids = |txs: Vec<TxLogEntry>| txs.into_iter().map(|tx| tx.id).collect::<Vec<u32>>();
 	for query in [None, Some(RetrieveTxQueryArgs::default())] {
 		let recent = retrieve(query.clone(), Some(true), TIP_HEIGHT)?;
 		for id in [1, 2] {
@@ -485,7 +485,7 @@ fn last_four_days_includes_recent_cancelled_transactions() -> Result<(), mwc_wal
 		] {
 			let mut all_ids = ids(retrieve(query.clone(), show, tip)?);
 			all_ids.sort_unstable();
-			assert_eq!(all_ids, (0..=11).collect::<Vec<_>>());
+			assert_eq!(all_ids, (0..=11).collect::<Vec<u32>>());
 		}
 	}
 

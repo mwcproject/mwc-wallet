@@ -1523,7 +1523,7 @@ mod tests {
 			.from_script(&destination, btc_network(Network::Floonet))
 			.unwrap()
 			.to_string();
-		let outputs: Vec<_> = (3..35)
+		let outputs: Vec<Output> = (3..35)
 			.map(|vout| Output {
 				out_point: OutPoint {
 					txid: bitcoin::Txid::from_byte_array([5; 32]),
@@ -1639,7 +1639,7 @@ mod tests {
 			.script(&data.refund.unwrap(), 1_541_355_813, &secp)
 			.unwrap();
 		let address = "my3RJuHrqhuCzVyft13VYRjGRQM51xg9rr".to_string();
-		let outputs: Vec<_> = (0..400)
+		let outputs: Vec<Output> = (0..400)
 			.map(|vout| Output {
 				out_point: OutPoint {
 					txid: bitcoin::Txid::from_byte_array([3; 32]),

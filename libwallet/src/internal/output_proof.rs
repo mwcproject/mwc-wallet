@@ -16,12 +16,12 @@
 
 use crate::Error;
 use crate::internal::keys;
-use mwc_wallet_util::mwc_core::core::Output;
+use mwc_wallet_util::mwc_core::core::{Output, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::libtx::{build, proof};
 use mwc_wallet_util::mwc_crates::secp;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::{Commitment, RangeProof};
+use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 use mwc_wallet_util::mwc_keychain::zeroizing_blake2b::zeroizing_blake2b;
 use mwc_wallet_util::mwc_keychain::{Identifier, Keychain, SwitchCommitmentType};
 use std::convert::TryFrom;
@@ -65,7 +65,7 @@ where
 /// Proof bytes and commitment verified together. Private fields ensure scan
 /// rewind helpers cannot accidentally bypass rangeproof validation.
 pub(crate) struct VerifiedOutputProof {
-	commit: Commitment,
+	commit: ValidatedCommitment,
 	proof: RangeProof,
 }
 
@@ -73,7 +73,7 @@ impl VerifiedOutputProof {
 	/// Verify one bounded group before attempting ownership recovery.
 	pub(crate) fn verify_batch(
 		secp: &mut Secp256k1,
-		outputs: Vec<(Commitment, RangeProof)>,
+		outputs: Vec<(ValidatedCommitment, RangeProof)>,
 	) -> Result<Vec<Self>, Error> {
 		if let Some((_, first)) = outputs.first() {
 			let proof_len = first.len()?;
@@ -82,7 +82,10 @@ impl VerifiedOutputProof {
 				.all(|(_, proof)| proof.len() == Ok(proof_len))
 			{
 				secp.verify_bullet_proof_multi(
-					outputs.iter().map(|(commit, _)| *commit).collect(),
+					outputs
+						.iter()
+						.map(|(commit, _)| commit.commitment())
+						.collect(),
 					outputs.iter().map(|(_, proof)| *proof).collect(),
 					None,
 				)?;
@@ -90,7 +93,7 @@ impl VerifiedOutputProof {
 				// Preserve the single-proof decoder's accepted formats when a
 				// page contains different proof lengths.
 				for (commit, proof) in &outputs {
-					proof::verify(secp, *commit, *proof, None)
+					proof::verify(secp, commit.commitment(), *proof, None)
 						.map_err(mwc_wallet_util::mwc_core::libtx::Error::from)?;
 				}
 			}
@@ -110,10 +113,10 @@ impl VerifiedOutputProof {
 		// A successful rewind proves only that this proof used the supplied
 		// viewing credential. Anyone with that credential can create unrelated
 		// valid outputs that match it; this does not prove spend ownership.
-		let rewind_nonce = zeroizing_blake2b(32, &self.commit.0, rewind_hash);
+		let rewind_nonce = zeroizing_blake2b(32, self.commit.as_bytes(), rewind_hash);
 		let nonce = SecretKey::from_slice(secp, rewind_nonce.as_slice())
 			.map_err(|e| Error::Nonce(format!("Unable to create nonce: {}", e)))?;
-		match secp.rewind_bullet_proof(self.commit, nonce, None, None, self.proof) {
+		match secp.rewind_bullet_proof(self.commit.commitment(), nonce, None, None, self.proof) {
 			Ok(info) => Ok(Some(info.value)),
 			Err(secp::Error::InvalidRangeProof) => Ok(None),
 			Err(e) => Err(mwc_wallet_util::mwc_core::libtx::Error::from(e).into()),
@@ -127,7 +130,7 @@ impl VerifiedOutputProof {
 		keychain: &K,
 		builder: &B,
 	) -> Result<Option<(u64, Identifier, SwitchCommitmentType, u32)>, Error> {
-		let (commit, proof) = (self.commit, self.proof);
+		let (commit, proof) = (self.commit.commitment(), self.proof);
 		let nonce = builder.rewind_nonce(secp, &commit).map_err(|e| {
 			mwc_wallet_util::mwc_core::libtx::Error::RangeProof(format!(
 				"Unable rewind for commit {:?}, {}",
@@ -196,10 +199,10 @@ fn rewind_with_height<K: Keychain, B: proof::ProofBuild>(
 	secp: &mut Secp256k1,
 	keychain: &K,
 	builder: &B,
-	commit: Commitment,
+	commit: secp::pedersen::Commitment,
 	proof: RangeProof,
 ) -> Result<Option<(u64, Identifier, SwitchCommitmentType, u32)>, Error> {
-	let verified = VerifiedOutputProof::verify_batch(secp, vec![(commit, proof)])?;
+	let verified = VerifiedOutputProof::verify_batch(secp, vec![(commit.try_into()?, proof)])?;
 	verified[0].rewind_with_height(secp, keychain, builder)
 }
 
@@ -309,14 +312,14 @@ mod tests {
 			output.commitment(),
 			keychain.commit(&secp, amount, &key_id, switch)?,
 		);
-		proof::verify(&mut secp, output.commitment(), output.proof(), None)?;
+		proof::verify(&mut secp, output.commitment(), output.proof, None)?;
 		assert_eq!(
 			rewind_with_height(
 				&mut secp,
 				&keychain,
 				&builder,
 				output.commitment(),
-				output.proof(),
+				output.proof,
 			)?,
 			Some((amount, key_id, switch, height)),
 		);

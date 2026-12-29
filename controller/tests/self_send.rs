@@ -21,7 +21,7 @@ use std::ops::DerefMut;
 use std::sync::Arc;
 
 use mwc_wallet_impls::test_framework::{self, LocalWalletClient};
-use mwc_wallet_libwallet::{InitTxArgs, OutputStatus, Slate, TxLogEntryType};
+use mwc_wallet_libwallet::{InitTxArgs, OutputStatus, Slate, TxLogEntry, TxLogEntryType};
 use std::thread;
 use std::time::Duration;
 
@@ -499,7 +499,7 @@ fn cross_account_cancel_test_impl(
 			)?;
 			let receiver_id = {
 				wallet_lock!(api.wallet_inst, w);
-				let group: Vec<_> = w
+				let group: Vec<TxLogEntry> = w
 					.tx_log_iter()?
 					.chain(w.tx_log_archive_iter()?)
 					.filter(|tx| tx.tx_slate_id == Some(slate_id))
@@ -519,7 +519,7 @@ fn cross_account_cancel_test_impl(
 			api.cancel_tx(m, Some(receiver_id), None)?;
 			{
 				wallet_lock!(api.wallet_inst, w);
-				let group: Vec<_> = w
+				let group: Vec<TxLogEntry> = w
 					.tx_log_iter()?
 					.chain(w.tx_log_archive_iter()?)
 					.filter(|tx| tx.tx_slate_id == Some(slate_id))
@@ -543,7 +543,7 @@ fn cross_account_cancel_test_impl(
 			api.scan(m, None, None, false)?;
 			{
 				wallet_lock!(api.wallet_inst, w);
-				let group: Vec<_> = w
+				let group: Vec<TxLogEntry> = w
 					.tx_log_iter()?
 					.chain(w.tx_log_archive_iter()?)
 					.filter(|tx| tx.tx_slate_id == Some(slate_id))
@@ -562,7 +562,7 @@ fn cross_account_cancel_test_impl(
 			api.cancel_tx(m, None, Some(slate_id))?;
 			{
 				wallet_lock!(api.wallet_inst, w);
-				let group: Vec<_> = w
+				let group: Vec<TxLogEntry> = w
 					.tx_log_iter()?
 					.chain(w.tx_log_archive_iter()?)
 					.filter(|tx| tx.tx_slate_id == Some(slate_id))

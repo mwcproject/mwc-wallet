@@ -30,7 +30,7 @@ use mwc_wallet_util::mwc_api::{
 	BlockHeaderPrintable, BlockPrintable, LocatedTxKernel, OutputListing, OutputPrintable,
 	OutputType, json_rpc,
 };
-use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel};
+use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel, ValidatedCommitment};
 use mwc_wallet_util::mwc_crates::libc;
 use mwc_wallet_util::mwc_crates::log::{debug, error, info};
 use mwc_wallet_util::mwc_crates::secp::pedersen;
@@ -356,11 +356,11 @@ impl NodeClient for CallbackNodeClient {
 	/// Get kernel implementation
 	fn get_kernel(
 		&self,
-		excess: &pedersen::Commitment,
+		excess: &ValidatedCommitment,
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<Option<(TxKernel, u64, u64)>, Error> {
-		let params = json!([excess.0.as_ref().to_hex(), min_height, max_height]);
+		let params = json!([excess, min_height, max_height]);
 
 		let (response, request_id) = self.process_request_raw("get_kernel", &params, None)?;
 		match response.into_result::<LocatedTxKernel>(&request_id) {
@@ -379,15 +379,11 @@ impl NodeClient for CallbackNodeClient {
 	/// Retrieve output details from node.
 	fn get_outputs_from_node(
 		&self,
-		wallet_outputs: &Vec<pedersen::Commitment>,
-	) -> Result<HashMap<pedersen::Commitment, NodeOutputDetails>, Error> {
+		wallet_outputs: &[pedersen::Commitment],
+	) -> Result<HashMap<ValidatedCommitment, NodeOutputDetails>, Error> {
 		let mut api_outputs = HashMap::new();
-		let query_params: Vec<String> = wallet_outputs
-			.iter()
-			.map(|commit| commit.as_ref().to_hex())
-			.collect();
-
-		for commits in query_params.chunks(200) {
+		for chunk in wallet_outputs.chunks(200) {
+			let commits: Vec<String> = chunk.iter().map(ToHex::to_hex).collect();
 			let params = json!([commits, null, null, false, false]);
 			let response =
 				self.process_request::<serde_json::Value>("get_outputs", &params, None)?;
@@ -404,7 +400,6 @@ impl NodeClient for CallbackNodeClient {
 				api_outputs.insert(
 					out.commit,
 					NodeOutputDetails {
-						commit: out.commit.as_ref().to_hex(),
 						height,
 						mmr_index: out.mmr_index,
 					},
@@ -424,11 +419,11 @@ impl NodeClient for CallbackNodeClient {
 		(
 			u64,
 			u64,
-			Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)>,
+			Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)>,
 		),
 		Error,
 	> {
-		let mut api_outputs: Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)> =
+		let mut api_outputs: Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)> =
 			Vec::new();
 
 		let params = json!([start_index, end_index, max_outputs, Some(true)]);
@@ -591,7 +586,7 @@ mod tests {
 	fn get_kernel_with_callback_response(
 		callback_name: &str,
 		response: serde_json::Value,
-		excess: &pedersen::Commitment,
+		excess: &ValidatedCommitment,
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<Option<(TxKernel, u64, u64)>, Error> {
@@ -612,11 +607,8 @@ mod tests {
 		result
 	}
 
-	fn valid_kernel_excess() -> pedersen::Commitment {
-		pedersen::Commitment::from_vec(
-			mwc_wallet_util::mwc_util::from_hex(VALID_KERNEL_EXCESS).unwrap(),
-		)
-		.unwrap()
+	fn valid_kernel_excess() -> ValidatedCommitment {
+		VALID_KERNEL_EXCESS.parse().unwrap()
 	}
 
 	fn located_kernel_response(height: u64) -> serde_json::Value {
@@ -846,7 +838,7 @@ mod tests {
 		)
 		.unwrap()
 		.expect("kernel within the requested heights should be returned");
-		assert_eq!(result.0.excess, excess);
+		assert_eq!(result.0.excess, Some(excess));
 		assert_eq!(result.1, 15);
 		assert_eq!(result.2, 7);
 	}

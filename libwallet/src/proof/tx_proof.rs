@@ -19,7 +19,7 @@ use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
 use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
-use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Secp256k1, pedersen};
+use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Secp256k1};
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::serde_json;
 use mwc_wallet_util::mwc_crates::uuid;
@@ -32,14 +32,13 @@ use crate::error::Error;
 use crate::internal::tx;
 use crate::slate_versions::VersionedSlate;
 use mwc_wallet_util::Mutex;
-use mwc_wallet_util::mwc_keychain::BlindingFactor;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path;
 
-use mwc_wallet_util::mwc_core::core::Committed;
 use mwc_wallet_util::mwc_core::core::amount_to_hr_string;
+use mwc_wallet_util::mwc_core::core::{Committed, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_crates::colored::*;
 use mwc_wallet_util::mwc_crates::log::warn;
@@ -445,9 +444,11 @@ pub struct TxProof {
 	/// Placeholder
 	pub fee: u64,
 	/// Placeholder
-	pub inputs: Vec<Commitment>,
+	#[serde(with = "crate::types::commitment_bytes")]
+	pub inputs: Vec<ValidatedCommitment>,
 	/// Placeholder
-	pub outputs: Vec<Commitment>,
+	#[serde(with = "crate::types::commitment_bytes")]
+	pub outputs: Vec<ValidatedCommitment>,
 	/// added to support the new proof implementation but be backward compatible
 	pub version: Option<String>,
 	/// this is the encrypted slate message, contains sender address
@@ -1226,12 +1227,12 @@ pub fn verify_tx_proof(
 	secp: &Secp256k1,
 ) -> Result<
 	(
-		ProvableAddress,           // from address
-		ProvableAddress,           // to address
-		u64,                       // amount
-		Vec<pedersen::Commitment>, // outputs
-		pedersen::Commitment,      // transaction kernel that was signed
-		String,                    // slate as a string
+		ProvableAddress,          // from address
+		ProvableAddress,          // to address
+		u64,                      // amount
+		Vec<ValidatedCommitment>, // outputs
+		ValidatedCommitment,      // transaction kernel that was signed
+		String,                   // slate as a string
 	),
 	Error,
 > {
@@ -1253,7 +1254,7 @@ pub fn verify_tx_proof(
 
 	// Validating amount & address against signed message.
 	let versioned_proof = tx_proof.version.is_some();
-	let mut kernel: Option<Commitment> = None;
+	let mut kernel = None;
 	if versioned_proof {
 		sender_address
 			.validate_mqs(secp, context_id)
@@ -1271,40 +1272,25 @@ pub fn verify_tx_proof(
 				)));
 			}
 		};
-		let expected_message = tx::payment_proof_message(
-			tx_proof.amount,
-			&tx_kernel.excess,
-			sender_address.public_key.clone(),
-		)?;
+		let excess = tx_kernel.validated_excess().map_err(|_| {
+			Error::TxProofVerify("Versioned proof slate is missing a kernel excess".into())
+		})?;
+		let expected_message =
+			tx::payment_proof_message(tx_proof.amount, excess, sender_address.public_key.clone())?;
 		if tx_proof.message != expected_message {
 			return Err(Error::TxProofVerify(
 				"Invalid message, amount, slate".into(),
 			));
 		}
-		kernel = Some(tx_kernel.excess.clone());
+		kernel = Some(*excess);
 	}
 
-	let inputs_ex = tx_proof.inputs.iter().collect::<HashSet<_>>();
-
-	let tx_input_commits = slate
-		.tx_or_err()?
-		.inputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	let mut inputs: Vec<pedersen::Commitment> = tx_input_commits
-		.into_iter()
-		.filter(|c| !inputs_ex.contains(c))
-		.collect();
-
-	let outputs_ex = tx_proof.outputs.iter().collect::<HashSet<_>>();
-
-	let tx_output_commits = slate
-		.tx_or_err()?
-		.outputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	let tx_output_set: HashSet<_> = tx_output_commits.iter().cloned().collect();
-	let mut outputs: Vec<pedersen::Commitment> = tx_output_commits
-		.into_iter()
+	let transaction = slate.tx_or_err()?;
+	let outputs_ex: HashSet<&ValidatedCommitment> = tx_proof.outputs.iter().collect();
+	let mut outputs: Vec<ValidatedCommitment> = transaction
+		.outputs_committed()
 		.filter(|c| !outputs_ex.contains(c))
+		.copied()
 		.collect();
 
 	let excess_parts: Vec<&PublicKey> = slate
@@ -1317,19 +1303,17 @@ pub fn verify_tx_proof(
 
 	// Validating if amount is correct
 	let commit_amount = secp.commit_value(tx_proof.amount)?;
-	inputs.push(commit_amount);
+	let mut input_com: Vec<Commitment> = transaction
+		.inputs_committed()
+		.map(|c| c.commitment())
+		.collect();
+	let mut output_com: Vec<Commitment> = transaction
+		.outputs_committed()
+		.map(|c| c.commitment())
+		.collect();
 
-	let mut input_com: Vec<pedersen::Commitment> = slate
-		.tx_or_err()?
-		.inputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	let mut output_com: Vec<pedersen::Commitment> = slate
-		.tx_or_err()?
-		.outputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-
-	let slate_offset = slate.tx_or_err()?.offset.clone();
-	if slate_offset != BlindingFactor::zero() {
+	let slate_offset = &transaction.offset;
+	if !slate_offset.is_zero() {
 		let offset_skey = slate_offset.secret_key(secp)?;
 		let offset_pubkey = PublicKey::from_secret_key(secp, &offset_skey)?;
 		input_com.push(Commitment::from_pubkey(secp, &offset_pubkey)?);
@@ -1342,7 +1326,7 @@ pub fn verify_tx_proof(
 	// A proof holder has the slate-encryption key and can re-encrypt modified
 	// contents. Bind the recomputed body excess to the kernel authenticated by
 	// the receiver's signature instead of trusting internal slate consistency.
-	if versioned_proof && kernel.as_ref() != Some(&excess_sum_com) {
+	if kernel.as_ref().is_some_and(|k| k.as_ref() != &excess_sum_com) {
 		return Err(Error::TxProofVerify(
 			"Slate transaction excess does not match receiver-authenticated kernel".into(),
 		));
@@ -1353,6 +1337,8 @@ pub fn verify_tx_proof(
 	}
 
 	if slate.compact_slate {
+		let tx_output_set: HashSet<&ValidatedCommitment> =
+			transaction.outputs_committed().collect();
 		for o in &tx_proof.outputs {
 			// tx_proof.outputs is unsigned proof data. Only commitments that
 			// are actually part of the transaction may be presented as its
@@ -1362,7 +1348,7 @@ pub fn verify_tx_proof(
 					"proof output is not part of the slate transaction".into(),
 				));
 			}
-			outputs.push(o.clone());
+			outputs.push(*o);
 		}
 	} else {
 		// Participant order is not fixed; ID 1 identifies the receiver.
@@ -1377,7 +1363,20 @@ pub fn verify_tx_proof(
 				))
 			})?
 			.public_blind_excess;
-		let commit_excess = secp.commit_sum(outputs.clone(), inputs)?;
+		let inputs_ex: HashSet<&ValidatedCommitment> = tx_proof.inputs.iter().collect();
+		let mut inputs: Vec<Commitment> = transaction
+			.inputs_committed()
+			.filter(|c| !inputs_ex.contains(c))
+			.map(|c| c.commitment())
+			.collect();
+		inputs.push(commit_amount);
+		let commit_excess = secp.commit_sum(
+			outputs
+				.iter()
+				.map(ValidatedCommitment::commitment)
+				.collect(),
+			inputs,
+		)?;
 		let pubkey_excess = commit_excess.to_pubkey(secp)?;
 
 		if *excess != pubkey_excess {
@@ -1392,7 +1391,7 @@ pub fn verify_tx_proof(
 			));
 		}
 
-		kernel = Some(excess_sum_com);
+		kernel = Some(ValidatedCommitment::new(secp, excess_sum_com)?);
 	}
 
 	Ok((
@@ -1414,7 +1413,10 @@ pub fn verify_tx_proof_wrapper(
 	let (sender, receiver, amount, outputs, excess_sum, slate_str) =
 		verify_tx_proof(context_id, tx_proof, secp)?;
 
-	let outputs = outputs.iter().map(|o| mwc_util::to_hex(&o.0)).collect();
+	let outputs = outputs
+		.iter()
+		.map(|o| mwc_util::to_hex(o.as_bytes()))
+		.collect();
 
 	// The verified sender is the MQS address the receiver signed into the
 	// proof message. For Tor proofs that carry the sender's attestation,
@@ -2321,15 +2323,16 @@ mod tests {
 		TxProof,
 		String,
 		String,
-		Commitment,
-		Commitment,
+		ValidatedCommitment,
+		ValidatedCommitment,
 		u64,
 		ProvableAddress,
 		SecretKey,
 	) {
 		use crate::slate::{ParticipantData, PaymentInfo};
 		use mwc_wallet_util::mwc_core::core::transaction::{
-			CommitWrapper, Inputs, Output, OutputFeatures, OutputIdentifier, Transaction, TxKernel,
+			Inputs, Output, OutputFeatures, OutputIdentifier, Transaction, TxKernel,
+			ValidatedCommitment,
 		};
 		use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 
@@ -2369,18 +2372,21 @@ mod tests {
 		)
 		.unwrap();
 		let excess_pubkey = excess_commit.to_pubkey(secp).unwrap();
+		let output_commit = ValidatedCommitment::new(secp, output_commit).unwrap();
+		let excess_commit = ValidatedCommitment::new(secp, excess_commit).unwrap();
 
 		let mut transaction = Transaction::empty();
-		transaction.body.inputs = Inputs::CommitOnly(vec![CommitWrapper::from(input_commit)]);
+		transaction.body.inputs =
+			Inputs::CommitOnly(vec![ValidatedCommitment::try_from(input_commit).unwrap()]);
 		transaction.body.outputs.push(Output {
 			identifier: OutputIdentifier {
 				features: OutputFeatures::Plain,
-				commit: output_commit.clone(),
+				commit: output_commit,
 			},
 			proof: RangeProof::zero(),
 		});
 		let mut kernel = TxKernel::empty().unwrap();
-		kernel.excess = excess_commit.clone();
+		kernel.excess = Some(excess_commit);
 		transaction.body.kernels.push(kernel);
 
 		let mut slate = Slate::blank(2, true).unwrap();
@@ -2456,8 +2462,11 @@ mod tests {
 		assert_eq!(result.sender_address, sender_onion);
 		assert_eq!(result.reciever_address, receiver_onion);
 		assert_eq!(result.amount, amount);
-		assert_eq!(result.outputs, vec![mwc_util::to_hex(&output_commit.0)]);
-		assert_eq!(result.kernel, mwc_util::to_hex(&excess_commit.0));
+		assert_eq!(
+			result.outputs,
+			vec![mwc_util::to_hex(output_commit.as_bytes())]
+		);
+		assert_eq!(result.kernel, mwc_util::to_hex(excess_commit.as_bytes()));
 	}
 
 	// tx_proof.outputs is unsigned proof data: for compact slates every entry
@@ -2473,7 +2482,7 @@ mod tests {
 		let junk = secp
 			.commit(42, SecretKey::from_slice(&secp, &[42u8; 32]).unwrap())
 			.unwrap();
-		proof.outputs = vec![junk];
+		proof.outputs = vec![junk.try_into().unwrap()];
 		let err = verify_tx_proof(0, &proof, &secp)
 			.err()
 			.expect("an output that is not part of the transaction must be rejected");
@@ -2485,7 +2494,7 @@ mod tests {
 
 		// The sender's real change output stays acceptable: it is in the slate.
 		let (mut proof, _, _, output_commit, _, _, _, _) = build_compact_tor_proof(&secp);
-		proof.outputs = vec![output_commit.clone()];
+		proof.outputs = vec![output_commit];
 		let (_, _, _, outputs, _, _) = verify_tx_proof(0, &proof, &secp)
 			.expect("a change output that is part of the transaction must verify");
 		assert_eq!(outputs, vec![output_commit]);

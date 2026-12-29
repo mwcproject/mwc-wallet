@@ -38,11 +38,10 @@ use crate::types::{
 use crate::Error;
 use crate::{InitTxArgs, LateLockArgs, SlateVersion};
 use mwc_wallet_util::mwc_core::consensus::valid_header_version;
-use mwc_wallet_util::mwc_core::core::HeaderVersion;
+use mwc_wallet_util::mwc_core::core::{HeaderVersion, ValidatedCommitment};
 use mwc_wallet_util::mwc_crates::log::debug;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-use mwc_wallet_util::mwc_crates::secp::Secp256k1;
-use mwc_wallet_util::mwc_crates::secp::{pedersen, EcdsaSignature};
+use mwc_wallet_util::mwc_crates::secp::{EcdsaSignature, Secp256k1};
 use mwc_wallet_util::mwc_keychain::{Identifier, Keychain};
 use mwc_wallet_util::mwc_util::OnionV3Address;
 use std::convert::TryInto;
@@ -151,7 +150,7 @@ pub fn estimate_send_tx<'a, T: ?Sized, C, K>(
 	num_change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
 	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
@@ -218,7 +217,7 @@ pub(crate) fn add_inputs_to_slate_round_1<'a, T: ?Sized, C, K>(
 	message: Option<String>,
 	_is_initiator: bool,
 	#[cfg(feature = "test-support")] use_test_rng: bool,
-	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
 	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
@@ -403,6 +402,7 @@ pub fn create_late_lock_context<'a, T: ?Sized, C, K>(
 	slate: &mut Slate,
 	current_height: u64,
 	init_tx_args: &InitTxArgs,
+	permitted_outputs: &Option<HashSet<ValidatedCommitment>>,
 	sanitized_message: Option<String>,
 	parent_key_id: &Identifier,
 	#[cfg(feature = "test-support")] use_test_rng: bool,
@@ -433,7 +433,7 @@ where
 		init_tx_args.num_change_outputs,
 		init_tx_args.selection_strategy_is_use_all,
 		&parent_key_id,
-		&init_tx_args.outputs,
+		permitted_outputs,
 		1,
 		init_tx_args.exclude_change_outputs.clone().unwrap_or(false),
 		init_tx_args.minimum_confirmations_change_outputs,
@@ -747,12 +747,9 @@ where
 		// Every input commitment recorded in the tx log must resolve to a wallet
 		// output; otherwise cancellation would commit while leaving unresolvable
 		// inputs Locked (e.g. outputs persisted without a cached commitment).
-		let resolved: Vec<String> = res.iter().map(|m| mwc_util::to_hex(&m.commit.0)).collect();
-		if tx
-			.input_commits
-			.iter()
-			.any(|c| !resolved.contains(&mwc_util::to_hex(&c.0)))
-		{
+		let resolved: std::collections::HashSet<ValidatedCommitment> =
+			res.iter().map(|m| m.commit).collect();
+		if tx.input_commits.iter().any(|c| !resolved.contains(c)) {
 			return Err(Error::TransactionNotCancellable(format!(
 				"Unable to resolve all inputs of transaction {}. Refresh the wallet and retry; aborting to avoid leaving outputs locked.",
 				tx_id_string
@@ -893,13 +890,13 @@ where
 		tx.kernel_excess = Some(slate.calc_excess(secp)?);
 	} else {
 		tx.kernel_excess = Some(
-			slate
+			*slate
 				.tx_or_err()?
 				.body
 				.kernels
 				.first()
 				.ok_or_else(|| Error::GenericError("Finalized transaction has no kernel".into()))?
-				.excess,
+				.validated_excess()?,
 		);
 	}
 	tx.stored_tx = Some(format!("{}.mwctx", slate.id));
@@ -982,13 +979,13 @@ where
 /// and binds the proof to one particular transaction.
 pub fn payment_proof_message(
 	amount: u64,
-	kernel_commitment: &pedersen::Commitment,
+	kernel_commitment: &ValidatedCommitment,
 	sender_address_publickey: String,
 ) -> Result<String, Error> {
 	let mut message = String::new();
-	debug!("the kernel excess is {:?}", kernel_commitment.0.to_vec());
+	debug!("the kernel excess is {:?}", kernel_commitment.as_bytes());
 	debug!("the sender public key is {}", &sender_address_publickey);
-	message.push_str(&mwc_util::to_hex(&kernel_commitment.0));
+	message.push_str(&mwc_util::to_hex(kernel_commitment.as_bytes()));
 	message.push_str(&sender_address_publickey);
 	message.push_str(&amount.to_string());
 	Ok(message)
@@ -1093,7 +1090,7 @@ pub(crate) fn validate_payment_proof_receiver_binding(
 /// compatibility plan with existing mwc713 and mwc-wallet implementations.
 pub fn create_payment_proof_signature(
 	amount: u64,
-	kernel_commitment: &pedersen::Commitment,
+	kernel_commitment: &ValidatedCommitment,
 	sender_address: ProvableAddress,
 	receiver_address: ProvableAddress,
 	sec_key: SecretKey,
@@ -1415,11 +1412,8 @@ mod test {
 	#[cfg(feature = "test-support")]
 	use mwc_wallet_util::mwc_core::libtx::{ProofBuilder, build};
 	use mwc_wallet_util::mwc_crates::ed25519_dalek;
-	#[cfg(feature = "test-support")]
-	use mwc_wallet_util::mwc_crates::secp::ContextFlag;
-	use mwc_wallet_util::mwc_crates::secp::Secp256k1;
+	use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-	use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 	use mwc_wallet_util::mwc_keychain::Identifier;
 	#[cfg(feature = "test-support")]
 	use mwc_wallet_util::mwc_keychain::{ExtKeychain, ExtKeychainPath, Keychain};
@@ -1632,11 +1626,17 @@ mod test {
 
 	#[test]
 	fn payment_proof_message_keeps_legacy_wire_format() {
-		let kernel = Commitment([2_u8; 33]);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let raw = secp.commit_value(23).unwrap();
+		let kernel = raw.try_into().unwrap();
 		let canonical_sender = "a".repeat(52);
 		assert_eq!(
 			payment_proof_message(23, &kernel, canonical_sender.clone()).unwrap(),
-			format!("{}{}23", "02".repeat(33), canonical_sender)
+			format!(
+				"{}{}23",
+				mwc_wallet_util::mwc_util::to_hex(&raw.0),
+				canonical_sender
+			)
 		);
 	}
 
@@ -1690,7 +1690,7 @@ mod test {
 	#[test]
 	fn payment_proof_signing_requires_receiver_key_binding() {
 		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-		let secp = Secp256k1::new().unwrap();
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
 		let signing_secret = SecretKey::from_slice(&secp, &[1_u8; 32]).unwrap();
 		let other_secret = SecretKey::from_slice(&secp, &[2_u8; 32]).unwrap();
 		let sender_secret = SecretKey::from_slice(&secp, &[3_u8; 32]).unwrap();
@@ -1709,7 +1709,7 @@ mod test {
 			&ed25519_dalek::SigningKey::from_bytes(&other_secret.0).verifying_key(),
 		)
 		.unwrap();
-		let kernel = Commitment([2_u8; 33]);
+		let kernel = secp.commit_value(23).unwrap().try_into().unwrap();
 
 		// Signing is wallet-agnostic: any address is accepted when the caller
 		// supplies its corresponding private key.
@@ -1802,7 +1802,7 @@ mod test {
 		)
 		.unwrap();
 
-		let inputs = tx2.inputs().into_commit_wrappers(0).unwrap();
+		let inputs = tx2.inputs().to_validated_commitments(0).unwrap();
 		assert_eq!(tx1.outputs()[0].commitment(), inputs[0].commitment());
 	}
 }

@@ -154,7 +154,7 @@ pub(crate) fn advance<C: EthNodeClient>(
 	// allowance until that transaction has a mined success or failure receipt.
 	// Reconcile/retry an existing deposit even if a later trade reserved the
 	// allowance before a reorg. Only new funding must wait for other owners.
-	let others: Vec<_> = entries
+	let others: Vec<(Uuid, Reservation)> = entries
 		.iter()
 		.filter(|(owner, _)| **owner != id && !matches!(phase, Complete | DepositPending(_)))
 		.map(|(owner, entry)| (*owner, entry.clone()))

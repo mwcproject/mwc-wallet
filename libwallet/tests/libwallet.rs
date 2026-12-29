@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! core::libtx specific tests
-use mwc_wallet_libwallet::proof::crypto::Hex;
 use mwc_wallet_libwallet::Context;
 use mwc_wallet_util::mwc_core::core::{transaction, FeeFields};
 use mwc_wallet_util::mwc_core::libtx::{aggsig, proof};
@@ -25,6 +24,7 @@ use mwc_wallet_util::mwc_keychain::{
 	BlindSum, BlindingFactor, ChildNumber, ExtKeychain, ExtKeychainPath, Keychain,
 	SwitchCommitmentType,
 };
+use mwc_wallet_util::mwc_util::ToHex;
 
 fn kernel_sig_msg() -> secp::Message {
 	transaction::KernelFeatures::Plain {
@@ -632,7 +632,7 @@ fn blind_factor() {
 
 	while i < 5 {
 		assert_eq!(
-			offset_commit.to_hex(&secp).unwrap(),
+			offset_commit.to_hex(),
 			"08460a7b966efffb36946f6dc3c17ff73ad789fc1c2df43c1258039ca2f9a1e3e6"
 		);
 		i = i + 1;

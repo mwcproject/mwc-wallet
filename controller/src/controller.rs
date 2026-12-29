@@ -3405,7 +3405,7 @@ impl OwnerV3Helpers {
 						.unwrap_or_else(|| value.to_string());
 					format!("{}: {}", name, value)
 				})
-				.collect::<Vec<_>>()
+				.collect::<Vec<String>>()
 				.join(", "),
 			other => other.to_string(),
 		};
@@ -4312,7 +4312,7 @@ mod owner_v3_helpers_tests {
 		let active_worker_threads = Arc::new(AtomicUsize::new(0));
 		let mut permits = (0..MAX_FOREIGN_API_THREADS)
 			.map(|_| ForeignApiThreadPermit::try_acquire(active_worker_threads.clone()).unwrap())
-			.collect::<Vec<_>>();
+			.collect::<Vec<ForeignApiThreadPermit>>();
 
 		assert_eq!(
 			active_worker_threads.load(Ordering::Acquire),
@@ -5205,13 +5205,14 @@ mod owner_v3_helpers_tests {
 			let mut connections = Vec::new();
 			for path in paths {
 				let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-				let (mut sender, connection) = hyper::client::conn::http2::handshake::<
-					_,
-					_,
-					Full<Bytes>,
-				>(TokioExecutor::new(), TokioIo::new(stream))
-				.await
-				.unwrap();
+				let (mut sender, connection) =
+					hyper::client::conn::http2::handshake::<
+						TokioExecutor,
+						TokioIo<tokio::net::TcpStream>,
+						Full<Bytes>,
+					>(TokioExecutor::new(), TokioIo::new(stream))
+					.await
+					.unwrap();
 				let connection = tokio::spawn(connection);
 				let request = Request::post(format!("http://{}{}", address, path))
 					.body(Full::new(Bytes::from_static(b"{}")))

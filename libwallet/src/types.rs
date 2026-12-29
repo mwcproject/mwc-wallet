@@ -27,9 +27,9 @@ use crate::Slate;
 use mwc_wallet_config::{MQSConfig, WalletConfig};
 use mwc_wallet_util::mwc_api;
 use mwc_wallet_util::mwc_core::core::hash::Hash;
-use mwc_wallet_util::mwc_core::core::Committed;
-use mwc_wallet_util::mwc_core::core::KernelFeatures;
-use mwc_wallet_util::mwc_core::core::{Output, Transaction, TxKernel};
+use mwc_wallet_util::mwc_core::core::{
+	Committed, KernelFeatures, Output, Transaction, TxKernel, ValidatedCommitment,
+};
 use mwc_wallet_util::mwc_core::libtx::{aggsig, secp_ser};
 use mwc_wallet_util::mwc_core::{global, ser};
 use mwc_wallet_util::mwc_crates::chrono::prelude::*;
@@ -46,7 +46,7 @@ use mwc_wallet_util::mwc_crates::serde_json;
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
 
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
-use mwc_wallet_util::mwc_keychain::{Identifier, Keychain};
+use mwc_wallet_util::mwc_keychain::{Identifier, Keychain, SwitchCommitmentType};
 use mwc_wallet_util::mwc_p2p;
 use mwc_wallet_util::mwc_p2p::TorConfig;
 use mwc_wallet_util::mwc_util::logger::LoggingConfig;
@@ -238,7 +238,7 @@ where
 		keychain_mask: Option<&SecretKey>,
 		amount: u64,
 		id: &Identifier,
-	) -> Result<Commitment, Error>;
+	) -> Result<ValidatedCommitment, Error>;
 
 	/// Set parent key id by stored account name
 	fn set_parent_key_id_by_name(&mut self, label: &str) -> Result<(), Error>;
@@ -525,8 +525,6 @@ pub struct NodeConnectionId {
 /// Node metadata for an unspent output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeOutputDetails {
-	/// Hex-encoded output commitment.
-	pub commit: String,
 	/// Block height at which the output was created.
 	pub height: u64,
 	/// Output position in the node's PMMR.
@@ -615,16 +613,16 @@ pub trait NodeClient: Send + Sync + Clone {
 	/// (tx_kernel, height, mmr_index)
 	fn get_kernel(
 		&self,
-		excess: &pedersen::Commitment,
+		excess: &ValidatedCommitment,
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<Option<(TxKernel, u64, u64)>, Error>;
 
-	/// Retrieve details for unspent outputs from the specified MWC node.
+	/// Retrieve unspent outputs keyed by the validated commitments returned by the node.
 	fn get_outputs_from_node(
 		&self,
-		wallet_outputs: &Vec<pedersen::Commitment>,
-	) -> Result<HashMap<pedersen::Commitment, NodeOutputDetails>, Error>;
+		wallet_outputs: &[pedersen::Commitment],
+	) -> Result<HashMap<ValidatedCommitment, NodeOutputDetails>, Error>;
 
 	/// Get a list of outputs from the node by traversing the UTXO
 	/// set in PMMR index order.
@@ -640,7 +638,7 @@ pub trait NodeClient: Send + Sync + Clone {
 		(
 			u64,
 			u64,
-			Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)>,
+			Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)>,
 		),
 		Error,
 	>;
@@ -681,7 +679,7 @@ pub struct NodeVersionInfo {
 /// enough to reconstruct the commitment associated with the ouput when the
 /// root private key is known.
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, PartialOrd, Eq, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(crate = "serde")]
 pub struct OutputData {
 	/// Root key_id that the key for this output is derived from
@@ -690,8 +688,9 @@ pub struct OutputData {
 	pub key_id: Identifier,
 	/// How many derivations down from the root key
 	pub n_child: u32,
-	/// The actual commit, optionally stored
-	pub commit: Option<String>,
+	/// Cached as a hex string on disk. Legacy outputs may omit the commitment.
+	#[serde(default)]
+	pub commit: Option<ValidatedCommitment>,
 	/// PMMR Index, used on restore in case of duplicate wallets using the same
 	/// key_id (2 wallets using same seed, for instance
 	#[serde(with = "secp_ser::opt_string_or_u64")]
@@ -737,6 +736,24 @@ impl ser::NetworkReadable for OutputData {
 }
 
 impl OutputData {
+	/// Derive the commitment only when a legacy or restored output has no cache.
+	pub(crate) fn commitment<K: Keychain>(
+		&self,
+		secp: &Secp256k1,
+		keychain: &K,
+	) -> Result<ValidatedCommitment, Error> {
+		if let Some(commit) = self.commit {
+			return Ok(commit);
+		}
+		let commit = keychain.commit(
+			secp,
+			self.value,
+			&self.key_id,
+			SwitchCommitmentType::Regular,
+		)?;
+		Ok(ValidatedCommitment::new(secp, commit)?)
+	}
+
 	/// Lock a given output to avoid conflicting use
 	pub fn lock(&mut self) {
 		self.status = OutputStatus::Locked;
@@ -783,7 +800,7 @@ impl OutputData {
 			{
 				// Eligible, but also let's check accross all TxSessions that can be alive
 				match &self.commit {
-					Some(commit) => input_is_free(commit),
+					Some(commit) => is_input_available(commit),
 					None => true,
 				}
 			} else {
@@ -905,11 +922,11 @@ pub struct Context {
 	#[serde(default)]
 	pub payment_proof_recipient_address: Option<String>,
 	/// Output commitments, mwc713 payment proof support.
-	#[serde(default)]
-	pub output_commits: Vec<Commitment>,
+	#[serde(default, with = "commitment_bytes")]
+	pub output_commits: Vec<ValidatedCommitment>,
 	/// Input commitments, mwc713 payment proof support.
-	#[serde(default)]
-	pub input_commits: Vec<Commitment>,
+	#[serde(default, with = "commitment_bytes")]
+	pub input_commits: Vec<ValidatedCommitment>,
 	/// If late-locking, store only the transaction construction preferences
 	/// needed later. Transport arguments and credentials are deliberately
 	/// excluded from this durable context.
@@ -917,7 +934,8 @@ pub struct Context {
 	pub late_lock_args: Option<LateLockArgs>,
 	/// for invoice I2 Only, store the tx excess so we can
 	/// remove it from the slate on return
-	pub calculated_excess: Option<pedersen::Commitment>,
+	#[serde(default, with = "commitment_bytes::optional")]
+	pub calculated_excess: Option<ValidatedCommitment>,
 	/// Slate message that was added from this participant.
 	pub message: Option<String>,
 	/// Kernel Lock height, used for response slate validation
@@ -1090,16 +1108,8 @@ impl Context {
 			issued_invoice_id: None,
 			payment_proof_derivation_index: None,
 			payment_proof_recipient_address: None,
-			output_commits: slate
-				.tx_or_err()?
-				.body
-				.outputs_committed()?
-				.collect::<Result<Vec<_>, _>>()?,
-			input_commits: slate
-				.tx_or_err()?
-				.body
-				.inputs_committed()?
-				.collect::<Result<Vec<_>, _>>()?,
+			output_commits: slate.tx_or_err()?.outputs_committed().copied().collect(),
+			input_commits: slate.tx_or_err()?.inputs_committed().copied().collect(),
 			calculated_excess: None,
 			late_lock_args: None,
 			message: None,
@@ -1187,31 +1197,23 @@ impl Context {
 
 			// Checking transaction...
 			// Inputs must match exactly
-			let mut slate_inputs = slate
-				.tx_or_err()?
-				.body
-				.inputs_committed()?
-				.collect::<Result<Vec<_>, _>>()?;
-			slate_inputs.sort_unstable();
-			let mut context_inputs = self.input_commits.clone();
-			context_inputs.sort_unstable();
+			let tx = slate.tx_or_err()?;
+			let mut slate_inputs: Vec<&ValidatedCommitment> = tx.inputs_committed().collect();
+			slate_inputs.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+			let mut context_inputs: Vec<&ValidatedCommitment> = self.input_commits.iter().collect();
+			context_inputs.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
 			if slate_inputs != context_inputs {
 				return Err(Error::SlateValidation("inputs mismatch".to_string()));
 			}
 
 			// Respond outputs must include send_slate's change outputs. Expected that some was added
-			let slate_outputs: Vec<Commitment> = slate
-				.tx_or_err()?
-				.body
-				.outputs
-				.clone()
-				.into_iter()
-				.map(|o| o.identifier.commit)
-				.collect();
-
 			for output in &self.output_commits {
-				if !slate_outputs.contains(output) {
+				if !tx
+					.outputs()
+					.iter()
+					.any(|out| out.identifier.commit == *output)
+				{
 					return Err(Error::SlateValidation("outputs mismatch".to_string()));
 				}
 			}
@@ -1333,8 +1335,8 @@ impl Context {
 	}
 
 	/// Returns all stored outputs
-	pub fn get_outputs(&self) -> Vec<(Identifier, Option<u64>, u64)> {
-		self.output_ids.clone()
+	pub fn get_outputs(&self) -> &[(Identifier, Option<u64>, u64)] {
+		&self.output_ids
 	}
 
 	/// Tracks IDs of my inputs into the transaction
@@ -1344,8 +1346,8 @@ impl Context {
 	}
 
 	/// Returns all stored input identifiers
-	pub fn get_inputs(&self) -> Vec<(Identifier, Option<u64>, u64)> {
-		self.input_ids.clone()
+	pub fn get_inputs(&self) -> &[(Identifier, Option<u64>, u64)] {
+		&self.input_ids
 	}
 
 	/// Returns private key, private nonce
@@ -1590,34 +1592,72 @@ pub struct TxLogEntry {
 	/// Location of the store transaction, (reference or resending)
 	pub stored_tx: Option<String>,
 	/// Associated kernel excess, for later lookup if necessary
-	#[serde(with = "secp_ser::option_commitment_serde")]
 	#[serde(default)]
-	pub kernel_excess: Option<pedersen::Commitment>,
+	pub kernel_excess: Option<ValidatedCommitment>,
 	/// Associated kernel offset, for later lookup if necessary
-	#[serde(
-		default,
-		serialize_with = "secp_ser::option_commitment_serde::serialize",
-		deserialize_with = "deserialize_tx_log_kernel_offset"
-	)]
-	pub kernel_offset: Option<pedersen::Commitment>,
+	#[serde(default, deserialize_with = "deserialize_tx_log_kernel_offset")]
+	pub kernel_offset: Option<ValidatedCommitment>,
 	/// Height reported when transaction was created, if lookup
 	/// of kernel is necessary
 	#[serde(default)]
 	pub kernel_lookup_min_height: Option<u64>,
-	/// Input commits as Strings, defined by send
-	#[serde(default = "TxLogEntry::default_commits")]
-	pub input_commits: Vec<pedersen::Commitment>,
-	/// Output commits as Strings, defined for send & recieve
-	#[serde(default = "TxLogEntry::default_commits")]
-	pub output_commits: Vec<pedersen::Commitment>,
+	/// Input commitments recorded by the sender.
+	#[serde(default, with = "commitment_bytes")]
+	pub input_commits: Vec<ValidatedCommitment>,
+	/// Output commitments recorded for sends and receipts.
+	#[serde(default, with = "commitment_bytes")]
+	pub output_commits: Vec<ValidatedCommitment>,
 	/// Track the time it took for a transaction to get reverted
 	#[serde(with = "option_duration_as_secs", default)]
 	pub reverted_after: Option<Duration>,
 }
 
+// Wallet logs, private contexts and payment proofs store commitments as
+// byte arrays. Preserve this representation while validating each value.
+pub(crate) mod commitment_bytes {
+	use super::*;
+	use serde::{de::Error, Deserializer, Serializer};
+
+	pub fn serialize<S: Serializer>(
+		values: &[ValidatedCommitment],
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
+		serializer.collect_seq(values.iter().map(AsRef::as_ref))
+	}
+
+	pub fn deserialize<'de, D: Deserializer<'de>>(
+		deserializer: D,
+	) -> Result<Vec<ValidatedCommitment>, D::Error> {
+		Vec::<Commitment>::deserialize(deserializer)?
+			.into_iter()
+			.map(|commit| ValidatedCommitment::try_from(commit).map_err(D::Error::custom))
+			.collect()
+	}
+
+	pub mod optional {
+		use super::*;
+
+		pub fn serialize<S: Serializer>(
+			value: &Option<ValidatedCommitment>,
+			serializer: S,
+		) -> Result<S::Ok, S::Error> {
+			value.as_ref().map(AsRef::as_ref).serialize(serializer)
+		}
+
+		pub fn deserialize<'de, D: Deserializer<'de>>(
+			deserializer: D,
+		) -> Result<Option<ValidatedCommitment>, D::Error> {
+			Option::<Commitment>::deserialize(deserializer)?
+				.map(ValidatedCommitment::try_from)
+				.transpose()
+				.map_err(D::Error::custom)
+		}
+	}
+}
+
 fn deserialize_tx_log_kernel_offset<'de, D>(
 	deserializer: D,
-) -> Result<Option<pedersen::Commitment>, D::Error>
+) -> Result<Option<ValidatedCommitment>, D::Error>
 where
 	D: serde::Deserializer<'de>,
 {
@@ -1634,10 +1674,7 @@ where
 		return Ok(None);
 	}
 
-	secp_ser::commitment_from_hex(serde::de::value::StringDeserializer::<D::Error>::new(
-		offset,
-	))
-	.map(Some)
+	offset.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 impl From<&TxLogEntry> for StoredTxLocator {
@@ -1655,10 +1692,11 @@ impl TxLogEntry {
 	/// outputs. An empty list cannot establish that the receive belongs to it.
 	pub(crate) fn outputs_in_transaction(&self, tx: &Transaction) -> bool {
 		!self.output_commits.is_empty()
-			&& self
-				.output_commits
-				.iter()
-				.all(|commit| tx.outputs().iter().any(|out| out.commitment() == *commit))
+			&& self.output_commits.iter().all(|commit| {
+				tx.outputs()
+					.iter()
+					.any(|out| out.identifier.commit == *commit)
+			})
 	}
 
 	/// Apply the same wallet-wide UUID checks before receiving and at commit.
@@ -1777,11 +1815,11 @@ impl TxLogEntry {
 		ttl_cutoff_height: Option<u64>,
 		messages: Option<ParticipantMessages>,
 		stored_tx: Option<String>,
-		kernel_excess: Option<pedersen::Commitment>,
-		kernel_offset: Option<pedersen::Commitment>,
+		kernel_excess: Option<ValidatedCommitment>,
+		kernel_offset: Option<ValidatedCommitment>,
 		kernel_lookup_min_height: Option<u64>,
-		input_commits: Vec<pedersen::Commitment>,
-		output_commits: Vec<pedersen::Commitment>,
+		input_commits: Vec<ValidatedCommitment>,
+		output_commits: Vec<ValidatedCommitment>,
 	) -> Self {
 		TxLogEntry {
 			parent_key_id,
@@ -1853,11 +1891,6 @@ impl TxLogEntry {
 	/// Return zero height - mean unknown. Needed for backward compatibility
 	pub fn default_output_height() -> u64 {
 		0
-	}
-
-	/// Return empty vector for older TxLog transactions
-	pub fn default_commits() -> Vec<pedersen::Commitment> {
-		vec![]
 	}
 
 	/// Return true if transaction cancelled
@@ -2119,7 +2152,7 @@ pub struct TxSession {
 	// Outputs to create in the storage
 	outputs: Vec<OutputData>,
 	// Input commits to lock and assign to this transaction (id, mmr, commit, amount)
-	input_commits: Vec<(Identifier, Option<u64>, Commitment, u64)>,
+	input_commits: Vec<(Identifier, Option<u64>, ValidatedCommitment, u64)>,
 	// Transacxtion to store in the wallet
 	transaction: Option<Transaction>,
 	// Identity whose lifetime owns this session's process-local input reservations.
@@ -2129,57 +2162,41 @@ pub struct TxSession {
 lazy_static! {
 	// No need to have context_id because commits are unique. TxSession and the
 	// sessionless invoice processing guard share this collection.
-	static ref TX_INPUT_RESERVATIONS: RecursiveRwLock<HashMap<String, Weak<()>>> =
+	static ref TX_INPUT_RESERVATIONS: RecursiveRwLock<HashMap<ValidatedCommitment, Weak<()>>> =
 		RecursiveRwLock::new(HashMap::new());
 }
 
-/// Atomically reserve commitments for one live transaction owner. Validate the
-/// complete set before inserting anything so a conflict cannot leave a partial
-/// reservation behind.
+/// Check all inputs before reserving any of them. Both passes use the same
+/// slice iterator under one lock, without allocating a list of keys.
 pub(crate) fn reserve_input_commits<'a, I>(owner: &Arc<()>, commits: I) -> Result<(), Error>
 where
-	I: IntoIterator<Item = &'a Commitment>,
+	I: IntoIterator<Item = &'a ValidatedCommitment> + Clone,
 {
-	let commits = commits
-		.into_iter()
-		.map(|commit| commit.to_hex())
-		.collect::<Vec<_>>();
 	let mut used_inputs = TX_INPUT_RESERVATIONS.write();
-	// Locked or spent outputs stop consulting input_is_free, so reclaim stale
-	// entries here as well as on direct lookup to keep this map bounded.
+	// Reclaim expired owners here so queries only need a read lock.
 	used_inputs.retain(|_, weak| weak.strong_count() > 0);
-	for commit in &commits {
-		if let Some(existing) = used_inputs.get(commit).and_then(|weak| weak.upgrade()) {
+	for commit in commits.clone() {
+		if let Some(existing) = used_inputs.get(commit).and_then(Weak::upgrade) {
 			if !Arc::ptr_eq(&existing, owner) {
 				return Err(Error::GenericError(format!(
 					"input {} is already reserved by another live transaction",
-					commit
+					commit.to_hex()
 				)));
 			}
 		}
 	}
 	for commit in commits {
-		used_inputs.insert(commit, Arc::downgrade(owner));
+		used_inputs.insert(*commit, Arc::downgrade(owner));
 	}
 	Ok(())
 }
 
-/// Returns `true` if the given commitment is **not** reserved by a live
-/// transaction session or Slate processing guard.
-pub fn input_is_free(commit: &String) -> bool {
-	let mut map = TX_INPUT_RESERVATIONS.write();
-	// Look up the commitment.
-	match map.get(commit) {
-		Some(weak) => {
-			if weak.upgrade().is_some() {
-				false // still locked, can't be used
-			} else {
-				map.remove(commit);
-				true // prev allocator is dead, can be used
-			}
-		}
-		None => true, // not present, so can be used
-	}
+/// True if no live transaction session or slate guard reserves this input.
+pub fn is_input_available(commit: &ValidatedCommitment) -> bool {
+	TX_INPUT_RESERVATIONS
+		.read()
+		.get(commit)
+		.is_none_or(|owner| owner.strong_count() == 0)
 }
 
 impl TxSession {
@@ -2255,13 +2272,13 @@ impl TxSession {
 	}
 
 	/// Input commits to lock and assign to this transaction (id, mmr, commit, amount)
-	pub fn get_input_commits(&self) -> &Vec<(Identifier, Option<u64>, Commitment, u64)> {
+	pub fn get_input_commits(&self) -> &Vec<(Identifier, Option<u64>, ValidatedCommitment, u64)> {
 		&self.input_commits
 	}
 	/// Se locked inputs
 	pub fn set_input_commits(
 		&mut self,
-		inputs: Vec<(Identifier, Option<u64>, Commitment, u64)>,
+		inputs: Vec<(Identifier, Option<u64>, ValidatedCommitment, u64)>,
 	) -> Result<(), Error> {
 		reserve_input_commits(
 			&self.reservation_owner,
@@ -2415,7 +2432,7 @@ impl TxSession {
 /// must always observe an available persistent output before finalizing.
 pub(crate) fn validate_deferred_input(
 	coin: &OutputData,
-	expected_commit: &Commitment,
+	expected_commit: &ValidatedCommitment,
 	expected_amount: u64,
 	slate_id: &Uuid,
 	locked_by_tx_log_id: Option<u32>,
@@ -2425,12 +2442,10 @@ pub(crate) fn validate_deferred_input(
 	let already_locked_by_this_tx = coin.status == OutputStatus::Locked
 		&& locked_by_tx_log_id.is_some()
 		&& coin.tx_log_entry == locked_by_tx_log_id;
-	let expected_commit_hex = expected_commit.to_hex();
 	let stored_commit_changed = coin
 		.commit
-		.as_deref()
-		.map(|commit| commit != expected_commit_hex.as_str())
-		.unwrap_or(false);
+		.as_ref()
+		.is_some_and(|commit| commit != expected_commit);
 
 	if (!available && !already_locked_by_this_tx)
 		|| coin.value != expected_amount
@@ -2444,7 +2459,7 @@ pub(crate) fn validate_deferred_input(
 /// Re-read a deferred session's inputs from the authoritative wallet backend.
 pub(crate) fn validate_deferred_inputs<'a, T: ?Sized, C, K>(
 	wallet: &T,
-	inputs: &[(Identifier, Option<u64>, Commitment, u64)],
+	inputs: &[(Identifier, Option<u64>, ValidatedCommitment, u64)],
 	slate_id: &Uuid,
 ) -> Result<(), Error>
 where
@@ -2636,9 +2651,13 @@ mod tests {
 		entry.tx_slate_id = Some(Uuid::new_v4());
 		entry.amount_credited = 42;
 		entry.confirmed = true;
-		entry.kernel_excess = Some(secp.commit_value(1).unwrap());
-		entry.output_commits = vec![secp.commit_value(2).unwrap()];
+		entry.kernel_excess = Some(secp.commit_value(1).unwrap().try_into().unwrap());
+		entry.output_commits = vec![secp.commit_value(2).unwrap().try_into().unwrap()];
 		let expected = serde_json::to_value(&entry).unwrap();
+		assert_eq!(
+			expected["output_commits"][0],
+			serde_json::to_value(secp.commit_value(2).unwrap()).unwrap()
+		);
 		let mut legacy = expected.clone();
 		legacy["kernel_offset"] = Value::String(LEGACY_ZERO_KERNEL_OFFSET.to_owned());
 
@@ -2658,7 +2677,10 @@ mod tests {
 	fn tx_log_preserves_valid_and_absent_kernel_offsets() {
 		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
 		let mut entry = TxLogEntry::new(Identifier::zero(), TxLogEntryType::TxReceived, 7);
-		for offset in [None, Some(secp.commit_value(1).unwrap())] {
+		for offset in [
+			None,
+			Some(secp.commit_value(1).unwrap().try_into().unwrap()),
+		] {
 			entry.kernel_offset = offset;
 			let value = serde_json::to_value(&entry).unwrap();
 			let restored = read_stored_tx_log(&value).unwrap();
@@ -2671,7 +2693,7 @@ mod tests {
 	}
 
 	#[test]
-	fn tx_log_rejects_invalid_kernel_commitments() {
+	fn tx_log_rejects_invalid_commitments() {
 		let entry = TxLogEntry::new(Identifier::zero(), TxLogEntryType::TxReceived, 7);
 		let original = serde_json::to_value(&entry).unwrap();
 		for offset in [
@@ -2691,15 +2713,20 @@ mod tests {
 			));
 		}
 
+		for field in ["input_commits", "output_commits"] {
+			let mut value = original.clone();
+			value[field] = serde_json::json!([vec![0u8; 33]]);
+			assert!(read_stored_tx_log(&value).is_err());
+		}
+
 		// The legacy zero offset is not a valid kernel excess or network commitment.
 		let mut value = original;
 		value["kernel_excess"] = Value::String(LEGACY_ZERO_KERNEL_OFFSET.to_owned());
 		assert!(read_stored_tx_log(&value).is_err());
-		let encoded = serde_json::to_string(LEGACY_ZERO_KERNEL_OFFSET).unwrap();
 		assert!(
-			secp_ser::option_commitment_serde::deserialize(
-				&mut serde_json::Deserializer::from_str(&encoded)
-			)
+			serde_json::from_value::<Option<ValidatedCommitment>>(Value::String(
+				LEGACY_ZERO_KERNEL_OFFSET.to_owned()
+			))
 			.is_err()
 		);
 	}
@@ -2725,12 +2752,9 @@ mod tests {
 		assert_eq!(locator.stored_tx, None);
 	}
 
-	#[test]
-	fn legacy_late_lock_context_drops_transport_credentials_when_rewritten() {
-		const API_SECRET: &str = "late-lock-api-secret-sentinel";
-		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
-		let context = Context::new(
-			&secp,
+	fn test_context(secp: &Secp256k1) -> Context {
+		Context::new(
+			secp,
 			&Identifier::zero(),
 			#[cfg(feature = "test-support")]
 			false,
@@ -2745,7 +2769,36 @@ mod tests {
 			None,
 			true,
 		)
-		.unwrap();
+		.unwrap()
+	}
+
+	#[test]
+	fn context_preserves_and_validates_commitment_bytes() {
+		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
+		let mut context = test_context(&secp);
+		let raw = secp.commit_value(7).unwrap();
+		let commit = ValidatedCommitment::new(&secp, raw).unwrap();
+		context.calculated_excess = Some(commit);
+		context.input_commits.push(commit);
+		let mut value = serde_json::to_value(&context).unwrap();
+		assert_eq!(
+			value["calculated_excess"],
+			serde_json::to_value(raw).unwrap()
+		);
+		assert_eq!(value["input_commits"][0], value["calculated_excess"]);
+
+		let restored: Context = serde_json::from_value(value.clone()).unwrap();
+		assert_eq!(restored.calculated_excess, Some(commit));
+		assert_eq!(restored.input_commits, vec![commit]);
+		value["calculated_excess"] = serde_json::json!(vec![0u8; 33]);
+		assert!(serde_json::from_value::<Context>(value).is_err());
+	}
+
+	#[test]
+	fn legacy_late_lock_context_drops_transport_credentials_when_rewritten() {
+		const API_SECRET: &str = "late-lock-api-secret-sentinel";
+		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
+		let context = test_context(&secp);
 		let legacy_args = InitTxArgs {
 			amount: 25,
 			minimum_confirmations: 3,
@@ -2844,17 +2897,47 @@ mod tests {
 	}
 
 	#[test]
+	fn cached_commitment_preserves_legacy_output_json() {
+		let hex = "0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb";
+		let mut record = serde_json::json!({
+			"root_key_id": Identifier::zero(), "key_id": Identifier::zero(),
+			"n_child": 0, "mmr_index": null, "value": "10", "status": "Unspent",
+			"height": "1", "lock_height": "0", "is_coinbase": false, "tx_log_entry": null
+		});
+		let missing: OutputData = serde_json::from_value(record.clone()).unwrap();
+		assert_eq!(missing.commit, None);
+		record["commit"] = serde_json::Value::Null;
+		assert_eq!(
+			serde_json::from_value::<OutputData>(record.clone()).unwrap(),
+			missing
+		);
+		record["commit"] = serde_json::json!(hex.to_uppercase());
+		let output: OutputData = serde_json::from_value(record.clone()).unwrap();
+		assert_eq!(output.commit, Some(hex.parse().unwrap()));
+		assert_eq!(serde_json::to_value(&output).unwrap()["commit"], hex);
+		for invalid in [
+			"00",
+			"080000000000000000000000000000000000000000000000000000000000000000",
+		] {
+			record["commit"] = serde_json::json!(invalid);
+			assert!(serde_json::from_value::<OutputData>(record.clone()).is_err());
+		}
+	}
+
+	#[test]
 	fn deferred_input_validation_rejects_changed_persistent_state() {
 		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
-		let commit = secp
+		let commit: ValidatedCommitment = secp
 			.commit(10, SecretKey::from_slice(&secp, &[21; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
 		let slate_id = Uuid::new_v4();
 		let mut coin = OutputData {
 			root_key_id: Identifier::zero(),
 			key_id: Identifier::zero(),
 			n_child: 0,
-			commit: Some(commit.to_hex()),
+			commit: Some(commit),
 			mmr_index: Some(1),
 			value: 10,
 			status: OutputStatus::Unspent,
@@ -2865,6 +2948,14 @@ mod tests {
 		};
 
 		assert!(validate_deferred_input(&coin, &commit, 10, &slate_id, None).is_ok());
+		coin.commit = None;
+		assert!(validate_deferred_input(&coin, &commit, 10, &slate_id, None).is_ok());
+		coin.commit = Some(secp.commit_value(10).unwrap().try_into().unwrap());
+		assert!(matches!(
+			validate_deferred_input(&coin, &commit, 10, &slate_id, None),
+			Err(Error::TransactionInputConflict(_))
+		));
+		coin.commit = Some(commit);
 
 		coin.status = OutputStatus::Locked;
 		assert!(matches!(
@@ -2886,14 +2977,20 @@ mod tests {
 	#[test]
 	fn used_inputs_of_dead_sessions_are_pruned() {
 		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
-		let commit1 = secp
+		let commit1: ValidatedCommitment = secp
 			.commit(10, SecretKey::from_slice(&secp, &[1; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
-		let commit2 = secp
+		let commit2: ValidatedCommitment = secp
 			.commit(20, SecretKey::from_slice(&secp, &[2; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
-		let stale_commit = secp
+		let stale_commit: ValidatedCommitment = secp
 			.commit(30, SecretKey::from_slice(&secp, &[3; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
 
 		// A live session holds its input; dropping the session leaves a stale entry.
@@ -2902,10 +2999,13 @@ mod tests {
 			session
 				.set_input_commits(vec![(Identifier::zero(), None, commit1.clone(), 10)])
 				.unwrap();
-			assert!(!input_is_free(&commit1.to_hex()));
+			assert!(!is_input_available(&commit1));
+			let upper: ValidatedCommitment = commit1.to_hex().to_uppercase().parse().unwrap();
+			assert!(!is_input_available(&upper));
+			assert!(is_input_available(&commit2));
 		}
-		// The lazy path reclaims a stale entry only when that commit is queried.
-		assert!(input_is_free(&commit1.to_hex()));
+		// An expired reservation immediately stops blocking selection.
+		assert!(is_input_available(&commit1));
 
 		// A stale entry whose output became Locked/Spent is never queried again;
 		// the next set_input_commits call must sweep it to keep the map bounded.
@@ -2922,21 +3022,25 @@ mod tests {
 
 		{
 			let map = TX_INPUT_RESERVATIONS.read();
-			assert!(map.contains_key(&commit2.to_hex()));
-			assert!(!map.contains_key(&stale_commit.to_hex()));
+			assert!(map.contains_key(&commit2));
+			assert!(!map.contains_key(&stale_commit));
 		}
 		// The live session's input is still reserved.
-		assert!(!input_is_free(&commit2.to_hex()));
+		assert!(!is_input_available(&commit2));
 	}
 
 	#[test]
 	fn set_input_commits_rejects_conflicts_with_live_sessions() {
 		let secp = Secp256k1::with_caps(secp::ContextFlag::Commit).unwrap();
-		let commit1 = secp
+		let commit1: ValidatedCommitment = secp
 			.commit(10, SecretKey::from_slice(&secp, &[11; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
-		let commit2 = secp
+		let commit2: ValidatedCommitment = secp
 			.commit(20, SecretKey::from_slice(&secp, &[12; 32]).unwrap())
+			.unwrap()
+			.try_into()
 			.unwrap();
 
 		let mut session1 = TxSession::new();
@@ -2947,9 +3051,13 @@ mod tests {
 		// A different live session must not silently take over the reservation.
 		let mut session2 = TxSession::new();
 		assert!(session2
-			.set_input_commits(vec![(Identifier::zero(), None, commit1.clone(), 10)])
+			.set_input_commits(vec![
+				(Identifier::zero(), None, commit2, 20),
+				(Identifier::zero(), None, commit1, 10),
+			])
 			.is_err());
-		assert!(input_is_free(&commit2.to_hex()));
+		// The free input before the conflict must not be partially reserved.
+		assert!(is_input_available(&commit2));
 
 		// An unreserved commit is accepted.
 		session2
@@ -3033,7 +3141,10 @@ mod tests {
 			.unwrap();
 		let secret = SecretKey::from_slice(&secp, &[1; 32]).unwrap();
 		let public = PublicKey::from_secret_key(&secp, &secret).unwrap();
-		let offset = Commitment::from_pubkey(&secp, &public).unwrap();
+		let offset = Commitment::from_pubkey(&secp, &public)
+			.unwrap()
+			.try_into()
+			.unwrap();
 
 		let mut pending = TxLogEntry::new(pending_parent, TxLogEntryType::TxReceived, 0);
 		pending.tx_slate_id = Some(slate_id);
@@ -3066,7 +3177,10 @@ mod tests {
 		let parent = Identifier::zero();
 		let secret = SecretKey::from_slice(&secp, &[1; 32]).unwrap();
 		let public = PublicKey::from_secret_key(&secp, &secret).unwrap();
-		let offset = Commitment::from_pubkey(&secp, &public).unwrap();
+		let offset = Commitment::from_pubkey(&secp, &public)
+			.unwrap()
+			.try_into()
+			.unwrap();
 
 		let mut pending = TxLogEntry::new(parent.clone(), TxLogEntryType::TxReceived, 0);
 		pending.tx_slate_id = Some(slate_id);

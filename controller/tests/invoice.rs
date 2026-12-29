@@ -22,8 +22,10 @@ use std::sync::Arc;
 
 use mwc_wallet_impls::test_framework::{self, LocalWalletClient};
 use mwc_wallet_libwallet::reply_cache::ReplyBinding;
-use mwc_wallet_libwallet::types::{input_is_free, TxSession};
-use mwc_wallet_libwallet::{InitTxArgs, IssueInvoiceTxArgs, Slate, SlateVersion, VersionedSlate};
+use mwc_wallet_libwallet::types::{is_input_available, TxSession};
+use mwc_wallet_libwallet::{
+	InitTxArgs, IssueInvoiceTxArgs, OutputCommitMapping, Slate, SlateVersion, VersionedSlate,
+};
 use mwc_wallet_util::mwc_core;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
@@ -35,7 +37,6 @@ use std::time::Duration;
 mod common;
 use common::{clean_output_dir, create_wallet_proxy, setup};
 use mwc_wallet_util::mwc_core::core::{Committed, Transaction};
-use mwc_wallet_util::mwc_util::ToHex;
 use mwc_wallet_util::Mutex;
 
 /// self send impl
@@ -479,16 +480,9 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 
 			let process_result = api.process_invoice_tx(m, None, &slate, &args)?;
 			slate = process_result.slate;
-			let selected_inputs = slate
-				.tx_or_err()?
-				.inputs_committed()
-				.expect("processed invoice inputs must be readable")
-				.collect::<Result<Vec<_>, _>>()
-				.expect("processed invoice input commitments must be valid");
-			assert!(!selected_inputs.is_empty());
-			assert!(selected_inputs
-				.iter()
-				.all(|commit| !input_is_free(&commit.to_hex())));
+			let tx = slate.tx_or_err()?;
+			assert!(!tx.inputs().is_empty());
+			assert!(tx.inputs_committed().all(|commit| !is_input_available(commit)));
 			api.tx_lock_outputs(m, None, &slate, None, 1)?;
 			drop(process_result.processing_guard);
 			Ok(())
@@ -564,7 +558,7 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 				.expect("invoice payment must create a TxSent entry");
 			assert_ne!(sent_tx.id, 0, "test must exercise a non-placeholder id");
 			let (_, _, outputs) = api.retrieve_outputs(m, true, false, Some(sent_tx.id))?;
-			let change_outputs: Vec<_> = outputs
+			let change_outputs: Vec<&OutputCommitMapping> = outputs
 				.iter()
 				.filter(|output| sent_tx.output_commits.contains(&output.commit))
 				.collect();

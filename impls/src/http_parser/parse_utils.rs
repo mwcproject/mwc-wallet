@@ -47,7 +47,7 @@ pub(crate) fn read_headers_with_limits(
 					max_header_bytes
 				)));
 			}
-			let raw = buf.drain(..idx).collect::<Vec<_>>();
+			let raw = buf.drain(..idx).collect::<Vec<u8>>();
 			return String::from_utf8(raw)
 				.map_err(|_| Error::ConnectionError("Invalid response, non-utf8 header".into()));
 		}

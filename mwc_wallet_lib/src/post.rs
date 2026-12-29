@@ -14,14 +14,9 @@
 
 use crate::wallet_lock;
 use mwc_wallet_libwallet::owner;
-use mwc_wallet_util::mwc_core::core::Transaction;
-use mwc_wallet_util::mwc_core::ser;
+use mwc_wallet_impls::read_stored_tx;
 use mwc_wallet_util::mwc_crates::dirs;
-use mwc_wallet_util::mwc_util::from_hex;
 use std::fs::File;
-use std::io::Read;
-
-const STORED_TX_PROTOCOL_VERSION: ser::ProtocolVersion = ser::ProtocolVersion(3);
 
 pub fn post(context_id: u32, input_path: String, fluff: Option<bool>) -> Result<(), String> {
 	let wallet = crate::mwc_wallet_calls::get_wallet_instance(context_id)?;
@@ -42,35 +37,10 @@ pub fn post(context_id: u32, input_path: String, fluff: Option<bool>) -> Result<
 		.flatten()
 		.unwrap_or("~".to_string());
 
-	let mut file = File::open(input_path.replace("~", &home_dir))
+	let file = File::open(input_path.replace("~", &home_dir))
 		.map_err(|e| format!("Unable to open {}, {}", input_path, e))?;
-	let mut txn_file = String::new();
-	file.read_to_string(&mut txn_file)
-		.map_err(|e| format!("Unable to read from {}, {}", input_path, e))?;
-	if txn_file.len() < 3 {
-		return Err(format!("File {} is empty", input_path));
-	}
-
-	let tx_bin = from_hex(&txn_file)
-		.map_err(|_s| format!("Unable to parse the content of the file {}", input_path))?;
-
-	let mut tx = None;
-	for version in [
-		STORED_TX_PROTOCOL_VERSION,
-		ser::ProtocolVersion(2),
-		ser::ProtocolVersion(1),
-	] {
-		if let Ok(parsed) = ser::deserialize_network_strict::<Transaction, _>(
-			&mut &tx_bin[..],
-			version,
-			context_id,
-			true,
-		) {
-			tx = Some(parsed);
-			break;
-		}
-	}
-	let tx = tx.ok_or_else(|| format!("Unable deserealize transaction from {}", input_path))?;
+	let tx = read_stored_tx(file, context_id)
+		.map_err(|e| format!("Unable to read transaction from {}, {}", input_path, e))?;
 
 	let client = {
 		wallet_lock!(wallet, w);

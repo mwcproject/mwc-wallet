@@ -20,7 +20,7 @@ use crate::internal::{keys, output_proof};
 use crate::slate::Slate;
 use crate::types::*;
 use mwc_wallet_util::mwc_core::core::{
-	amount_to_hr_string, Committed, Inputs, OutputFeatures,
+	Committed, Inputs, OutputFeatures, ValidatedCommitment, amount_to_hr_string,
 };
 use mwc_wallet_util::mwc_core::consensus;
 use mwc_wallet_util::mwc_core::libtx::{
@@ -36,7 +36,7 @@ use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_keychain::{
 	BlindingFactor, Identifier, Keychain,
 };
-use mwc_wallet_util::mwc_util::{self, ToHex};
+use mwc_wallet_util::mwc_util::ToHex;
 use std::collections::HashSet;
 use std::convert::TryFrom;
 
@@ -60,7 +60,7 @@ pub fn build_send_tx<'a, T: ?Sized, C, K>(
 	participant_id: usize,
 	#[cfg(feature = "test-support")] use_test_nonce: bool,
 	#[cfg(feature = "test-support")] is_initiator: bool,
-	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
 	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
@@ -192,19 +192,20 @@ pub(crate) fn input_commits_from_context<'a, T: ?Sized, C, K>(
 	secp: &Secp256k1,
 	keychain_mask: Option<&SecretKey>,
 	context: &Context,
-) -> Result<Vec<(Identifier, Option<u64>, Commitment, u64)>, Error>
+) -> Result<Vec<(Identifier, Option<u64>, ValidatedCommitment, u64)>, Error>
 where
 	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let mut input_commits = Vec::new();
-	for (id, mmr, amount) in context.get_inputs() {
+	let inputs = context.get_inputs();
+	let mut input_commits = Vec::with_capacity(inputs.len());
+	for (id, mmr, amount) in inputs {
 		input_commits.push((
 			id.clone(),
-			mmr,
-			wallet.calc_commit(secp, keychain_mask, amount, &id)?,
-			amount,
+			*mmr,
+			wallet.calc_commit(secp, keychain_mask, *amount, id)?,
+			*amount,
 		));
 	}
 	Ok(input_commits)
@@ -221,7 +222,7 @@ pub fn lock_tx_context<'a, T: ?Sized, C, K>(
 	current_height: u64,
 	context: &Context,
 	address: Option<String>,
-	excess_override: Option<Commitment>,
+	excess_override: Option<ValidatedCommitment>,
 	// When present, publish this context in the same state transition as the
 	// input locks, change outputs and transaction log. This is used by late
 	// locking so a failed lock cannot consume its retry instructions.
@@ -232,13 +233,14 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let mut output_commits: Vec<(Identifier, Commitment, u64)> = Vec::new();
 	// Store cached commits before locking wallet
-	for (id, _, change_amount) in context.get_outputs() {
+	let change_outputs = context.get_outputs();
+	let mut output_commits = Vec::with_capacity(change_outputs.len());
+	for (id, _, change_amount) in change_outputs {
 		output_commits.push((
-			id.clone(),
-			wallet.calc_commit(secp, keychain_mask, change_amount, &id)?,
-			change_amount,
+			id,
+			wallet.calc_commit(secp, keychain_mask, *change_amount, id)?,
+			*change_amount,
 		));
 	}
 
@@ -314,12 +316,9 @@ where
 	}
 	t.kernel_lookup_min_height = Some(current_height);
 
-	t.num_inputs = context.input_commits.len();
-	t.input_commits = context.input_commits.clone();
-
-	if context.late_lock_args.is_none() || !t.input_commits.is_empty() {
-		t.num_inputs = input_commits.len();
-		t.input_commits.clear();
+	t.input_commits.clear();
+	if context.late_lock_args.is_none() || !context.input_commits.is_empty() {
+		t.input_commits.reserve(input_commits.len());
 		t.amount_debited = 0;
 		for (_id, _mmr, commit, amount) in &input_commits {
 			t.amount_debited = t.amount_debited.checked_add(*amount).ok_or_else(|| {
@@ -328,20 +327,22 @@ where
 					t.amount_debited, amount
 				))
 			})?;
-			t.input_commits.push(commit.clone());
+			t.input_commits.push(*commit);
 		}
 	} else {
 		// It is lock later case. No inputs does exist yet.
 		t.amount_debited = slate.amount;
 	}
 
+	t.num_inputs = t.input_commits.len();
 	t.messages = messages;
 
 	// write the output representing our change
 	t.num_outputs = 0;
 	t.amount_credited = 0;
 	t.output_commits.clear();
-	let mut outputs = Vec::new();
+	t.output_commits.reserve(output_commits.len());
+	let mut outputs = Vec::with_capacity(output_commits.len());
 	for (id, commit, change_amount) in output_commits {
 		t.amount_credited = t.amount_credited
 			.checked_add(change_amount)
@@ -353,12 +354,12 @@ where
 			})?;
 		// The count is derived from the Vec length, whose allocation invariant guarantees it fits usize.
 		t.num_outputs += 1;
-		t.output_commits.push(commit.clone());
+		t.output_commits.push(commit);
 		outputs.push(OutputData {
 			root_key_id: parent_key_id.clone(),
 			key_id: id.clone(),
-			n_child: keys::output_child_index(&id)?,
-			commit: Some(ToHex::to_hex(&commit)),
+			n_child: keys::output_child_index(id)?,
+			commit: Some(commit),
 			mmr_index: None,
 			value: change_amount,
 			status: OutputStatus::Unconfirmed,
@@ -372,14 +373,14 @@ where
 	// Resolve the transaction before mutating either a session or a backend
 	// batch. In the session branch every operation after the fallible input
 	// reservation is deliberately infallible.
-	let transaction = slate.tx_or_err()?.clone();
+	let transaction = slate.tx_or_err()?;
 
 	match tx_session {
 		Some(tx) => {
 			tx.set_input_commits(input_commits)?;
-			tx.set_tx_log_entry(t.clone());
+			tx.set_tx_log_entry(t);
 			tx.set_outputs(outputs);
-			tx.set_transaction(transaction);
+			tx.set_transaction(transaction.clone());
 			if let Some(participant_id) = context_update_participant {
 				tx.set_context_participant(context.clone(), participant_id);
 			}
@@ -412,7 +413,7 @@ where
 				batch.lock_output(&mut coin)?;
 			}
 
-			batch.save_tx_log_entry(t.clone(), &parent_key_id)?;
+			batch.save_tx_log_entry(t, &parent_key_id)?;
 			if let Some(participant_id) = context_update_participant {
 				batch.save_private_context(
 					secp,
@@ -426,7 +427,7 @@ where
 			// references it, mirroring TxSession::save_tx_data_into_batch: an
 			// orphaned file on commit failure is harmless, while a committed
 			// log entry without its file is not.
-			batch.store_tx(&format!("{}", slate.id), &transaction)?;
+			batch.store_tx(&format!("{}", slate.id), transaction)?;
 			batch.commit()?;
 		}
 	}
@@ -630,12 +631,10 @@ where
 
 	let messages = Some(slate.participant_messages());
 
-	let mut commit_vec = Vec::new();
-	let mut commit_ped = Vec::new();
+	let mut output_commits = Vec::with_capacity(key_vec_amounts.len());
 	for kva in &key_vec_amounts {
 		let commit = wallet.calc_commit(secp, keychain_mask, kva.1, &kva.0)?;
-		commit_ped.push(commit);
-		commit_vec.push(Some(commit.to_hex()));
+		output_commits.push(commit);
 	}
 
 	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxReceived, 0);
@@ -643,7 +642,7 @@ where
 	t.amount_credited = amount;
 	t.address = address;
 	t.num_outputs = key_vec_amounts.len();
-	t.output_commits = commit_ped;
+	t.output_commits = output_commits;
 	t.messages = messages;
 	t.ttl_cutoff_height = slate.ttl_cutoff_height;
 	//add the offset to the database tx record.
@@ -652,7 +651,7 @@ where
 		let offset_skey = offset.secret_key(secp)?;
 		let offset_pubkey = PublicKey::from_secret_key(secp, &offset_skey)?;
 		let offset_commit = Commitment::from_pubkey(secp, &offset_pubkey)?;
-		t.kernel_offset = Some(offset_commit);
+		t.kernel_offset = Some(ValidatedCommitment::new(secp, offset_commit)?);
 	}
 
 	if t.ttl_cutoff_height == Some(0) {
@@ -666,18 +665,18 @@ where
 	t.kernel_lookup_min_height = Some(current_height);
 
 	let mut outputs = Vec::new();
-	if key_vec_amounts.len() != commit_vec.len() {
+	if key_vec_amounts.len() != t.output_commits.len() {
 		return Err(Error::GenericError(
 			"Output key and commitment counts differ".to_owned(),
 		));
 	}
-	for (kva, commit) in key_vec_amounts.iter().zip(commit_vec.iter()) {
+	for (kva, commit) in key_vec_amounts.iter().zip(t.output_commits.iter()) {
 		outputs.push(OutputData {
 			root_key_id: parent_key_id.clone(),
 			key_id: kva.0.clone(),
 			mmr_index: None,
 			n_child: keys::output_child_index(&kva.0)?,
-			commit: commit.clone(),
+			commit: Some(*commit),
 			value: kva.1,
 			status: OutputStatus::Unconfirmed,
 			height: height,
@@ -760,7 +759,7 @@ pub fn select_send_tx<'a, T: ?Sized, C, K, B>(
 	change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
 	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
@@ -853,7 +852,7 @@ pub fn select_coins_and_fee<'a, T: ?Sized, C, K>(
 	change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
 	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
@@ -1241,8 +1240,8 @@ fn bounded_optimal_outputs_num(optimal_outputs_num: usize, max_outputs: usize) -
 
 fn output_is_eligible_for_selection(
 	out: &OutputData,
-	outputs: &Option<HashSet<String>>,
-	change_outputs: &HashSet<String>,
+	outputs: &Option<HashSet<ValidatedCommitment>>,
+	change_outputs: &HashSet<ValidatedCommitment>,
 	current_height: u64,
 	minimum_confirmations: u64,
 	change_output_minimum_confirmations: u64,
@@ -1290,7 +1289,7 @@ pub fn select_coins<'a, T: ?Sized, C, K>(
 	max_outputs: usize,
 	select_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	optimal_outputs_num: usize,
@@ -1303,22 +1302,16 @@ where
 	K: Keychain + 'a,
 {
 	validate_max_outputs(max_outputs)?;
-	let mut change_outputs: HashSet<String> = HashSet::new();
+	let mut change_outputs: HashSet<ValidatedCommitment> = HashSet::new();
 	if exclude_change_outputs {
 		// A zero general confirmation threshold explicitly permits every otherwise-spendable
 		// output to be used without confirmations, including unconfirmed change. The separate
 		// change threshold is intended for the usual policy where confirmed change requires
 		// fewer confirmations than other outputs, so only confirmed sent transactions are
 		// classified as change here.
-		let txs: Vec<TxLogEntry> = wallet
-			.tx_log_iter()?
-			.filter(|tx_entry| tx_entry.tx_type == TxLogEntryType::TxSent && tx_entry.confirmed)
-			.collect();
-
-		for tx in &txs {
-			for o in &tx.output_commits {
-				let commit = format!("{}", mwc_util::to_hex(&o.0));
-				change_outputs.insert(commit);
+		for tx in wallet.tx_log_iter()? {
+			if tx.tx_type == TxLogEntryType::TxSent && tx.confirmed {
+				change_outputs.extend(tx.output_commits);
 			}
 		}
 	}
@@ -1528,8 +1521,8 @@ where
 	};
 
 	for (id, mmr, amount) in context.get_inputs() {
-		let output = wallet.get(&id, &mmr)?;
-		if amount != output.value {
+		let output = wallet.get(id, mmr)?;
+		if *amount != output.value {
 			return Err(Error::SlateValidation(format!(
 				"selection::validate_context_input_features, wallet input value mismatch for key_id={} mmr_index={:?}, actual={} expected={}",
 				id, mmr, output.value, amount
@@ -1539,7 +1532,7 @@ where
 		let commit = wallet.calc_commit(secp, keychain_mask, output.value, &output.key_id)?;
 		let input = inputs
 			.iter()
-			.find(|input| input.commitment() == commit)
+			.find(|input| input.commit == commit)
 			.ok_or_else(|| {
 				Error::SlateValidation(format!(
 					"selection::validate_context_input_features, sender input is missing from the returned slate, commitment={}",
@@ -1619,18 +1612,13 @@ where
 	)?;
 
 	let mut parts = vec![];
-	let existing_input_commits = slate
-		.tx_or_err()?
-		.inputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	let existing_output_commits = slate
-		.tx_or_err()?
-		.outputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
+	let tx = slate.tx_or_err()?;
+	let existing_input_commits: HashSet<&ValidatedCommitment> = tx.inputs_committed().collect();
+	let existing_output_commits: HashSet<&ValidatedCommitment> = tx.outputs_committed().collect();
 
 	for (id, mmr, amount) in context.get_inputs() {
-		let out = wallet.get(&id, &mmr)?;
-		if amount != out.value {
+		let out = wallet.get(id, mmr)?;
+		if *amount != out.value {
 			return Err(Error::GenericError(format!(
 				"Internal error. Output value {} doesn't match expected {} for {} {:?}",
 				out.value, amount, id, mmr
@@ -1655,12 +1643,12 @@ where
 		}
 	}
 
-	let mut saved_outputs = None;
+	let mut saved_tx = None;
 	for (id, mmr, amount) in context.get_outputs() {
 		let stored_value = match tx_session {
 			Some(ts_ses) => {
 				// Session outputs must not already be present in the wallet database.
-				match wallet.get(&id, &mmr) {
+				match wallet.get(id, mmr) {
 					Ok(_) => {
 						return Err(Error::GenericError(format!(
 							"selection::repopulate_tx, session output already exists, key_id={} mmr_index={:?}",
@@ -1676,10 +1664,10 @@ where
 				ts_ses
 					.get_outputs()
 					.iter()
-					.find(|out| out.key_id == id)
+					.find(|out| &out.key_id == id)
 					.map(|out| out.value)
 			}
-			None => match wallet.get(&id, &mmr) {
+			None => match wallet.get(id, mmr) {
 				Ok(out) => Some(out.value),
 				// Expected: the context output has not been persisted to the
 				// wallet store (e.g. a not-yet-created change output).
@@ -1689,7 +1677,7 @@ where
 			},
 		};
 		if let Some(value) = stored_value {
-			if amount != value {
+			if *amount != value {
 				return Err(Error::GenericError(format!(
 					"Internal error. Output value {} doesn't match expected {} for {} {:?}",
 					value, amount, id, mmr
@@ -1698,14 +1686,14 @@ where
 		} else if missing_output_height.is_none() {
 			continue;
 		}
-		let commit = wallet.calc_commit(secp, keychain_mask, amount, &id)?;
+		let commit = wallet.calc_commit(secp, keychain_mask, *amount, id)?;
 		if existing_output_commits.contains(&commit) {
 			continue;
 		}
 		if let Some((_, height)) = context
 			.output_build_heights
 			.iter()
-			.find(|(key, _)| key == &id)
+			.find(|(key, _)| key == id)
 		{
 			// A compact rebuild reuses the output key and commitment. Its rewind
 			// nonce therefore reuses alpha/rho and sL/sR. Changing the message's
@@ -1713,37 +1701,35 @@ where
 			// use a height-bound private nonce. Reuse the original height so the
 			// complete proof is identical; OutputData.height is mutable lock/chain
 			// metadata and must not be used as the proof construction height.
-			parts.push(build::height_tagged_output(
-				amount,
-				id.clone(),
-				*height,
-			));
+			parts.push(build::height_tagged_output(*amount, id.clone(), *height));
 		} else {
 			// Older contexts did not persist the original height. Reuse their
 			// saved proof verbatim; never guess a height and create another proof.
-			if saved_outputs.is_none() {
-				let transaction = match tx_session {
-					Some(session) => session.get_transaction().clone(),
-					None => match wallet.get_stored_tx_by_uuid(&slate.id.to_string(), false) {
-						Ok(tx) => Some(tx),
-						Err(Error::TransactionNotFound(_)) => None,
-						Err(e) => return Err(e),
-					},
-				};
-				saved_outputs = Some(
-					transaction
-						.map(|tx| tx.outputs().to_vec())
-						.unwrap_or_default(),
-				);
-			}
-			let original = saved_outputs
-				.as_ref()
-				.and_then(|outputs| outputs.iter().find(|out| out.commitment() == commit))
+			let transaction = match tx_session {
+				Some(session) => session.get_transaction().as_ref(),
+				None => {
+					if saved_tx.is_none() {
+						saved_tx = match wallet.get_stored_tx_by_uuid(&slate.id.to_string(), false)
+						{
+							Ok(tx) => Some(tx),
+							Err(Error::TransactionNotFound(_)) => None,
+							Err(e) => return Err(e),
+						};
+					}
+					saved_tx.as_ref()
+				}
+			};
+			let original = transaction
+				.and_then(|tx| tx.outputs().iter().find(|out| out.identifier.commit == commit))
 				.ok_or_else(|| Error::SlateValidation(format!(
 					"Cannot rebuild output {}: its original proof and construction height are unavailable. Cancel and recreate the transaction.",
 					id
 				)))?;
-			parts.push(output_proof::existing_output(amount, id, original.clone()));
+			parts.push(output_proof::existing_output(
+				*amount,
+				id.clone(),
+				original.clone(),
+			));
 		}
 	}
 
@@ -1789,11 +1775,15 @@ mod tests {
 
 	#[test]
 	fn explicitly_selected_change_uses_change_confirmation_threshold() {
+		let commit: ValidatedCommitment =
+			"0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb"
+				.parse()
+				.unwrap();
 		let output = OutputData {
 			root_key_id: Identifier::zero(),
 			key_id: Identifier::zero(),
 			n_child: 0,
-			commit: Some("selected-change".to_owned()),
+			commit: Some(commit),
 			mmr_index: None,
 			value: 1,
 			status: OutputStatus::Unspent,
@@ -1802,8 +1792,8 @@ mod tests {
 			is_coinbase: false,
 			tx_log_entry: None,
 		};
-		let selected_outputs = Some(["selected-change".to_owned()].into_iter().collect());
-		let change_outputs = ["selected-change".to_owned()].into_iter().collect();
+		let selected_outputs = Some([commit].into_iter().collect());
+		let change_outputs = [commit].into_iter().collect();
 
 		// At height 10 this output has three confirmations. It meets the normal
 		// threshold of two, but not the configured change threshold of four.

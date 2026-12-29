@@ -46,19 +46,17 @@ use mwc_wallet_util::mwc_chain::types::NoopAdapter;
 use mwc_wallet_util::mwc_chain::Chain;
 use mwc_wallet_util::mwc_core::core::hash::{Hash, Hashed};
 use mwc_wallet_util::mwc_core::core::BlockHeader;
-use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel};
+use mwc_wallet_util::mwc_core::core::{Transaction, TxKernel, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_core::global::{set_local_chain_type, set_local_nrd_enabled, ChainTypes};
 use mwc_wallet_util::mwc_core::pow;
 use mwc_wallet_util::mwc_crates::log::{error, info, trace};
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 use mwc_wallet_util::mwc_crates::secp::pedersen;
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_crates::serde_json;
 use mwc_wallet_util::mwc_keychain::Keychain;
 use mwc_wallet_util::mwc_p2p::types::PeerInfoDisplayLegacy;
-use mwc_wallet_util::mwc_util;
 use mwc_wallet_util::mwc_util::ToHex;
 use mwc_wallet_util::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -149,7 +147,7 @@ fn pmmr_output_request_from_json(body: &str) -> Result<(u64, Option<u64>, u64), 
 }
 
 fn kernel_request_to_json(
-	excess: &str,
+	excess: &ValidatedCommitment,
 	min_height: Option<u64>,
 	max_height: Option<u64>,
 ) -> Result<String, serde_json::Error> {
@@ -158,7 +156,7 @@ fn kernel_request_to_json(
 
 fn kernel_request_from_json(
 	body: &str,
-) -> Result<(String, Option<u64>, Option<u64>), serde_json::Error> {
+) -> Result<(ValidatedCommitment, Option<u64>, Option<u64>), serde_json::Error> {
 	serde_json::from_str(body)
 }
 
@@ -214,7 +212,7 @@ fn output_listing_from_json(
 					))
 				})
 		})
-		.collect::<Result<Vec<_>, _>>()?;
+		.collect::<Result<Vec<mwc_api::OutputPrintable>, mwc_wallet_libwallet::Error>>()?;
 
 	Ok(mwc_api::OutputListing {
 		last_retrieved_index,
@@ -287,7 +285,7 @@ fn block_printables_from_json(
 						))
 					})
 				})
-				.collect::<Result<Vec<_>, _>>()?;
+				.collect::<Result<Vec<mwc_api::OutputPrintable>, mwc_wallet_libwallet::Error>>()?;
 			let kernels =
 				serde_json::from_value(block.get("kernels").cloned().ok_or_else(|| {
 					mwc_wallet_libwallet::Error::ClientCallback(
@@ -819,17 +817,17 @@ where
 		&mut self,
 		m: WalletProxyMessage,
 	) -> Result<WalletProxyMessage, mwc_wallet_libwallet::Error> {
-		// The matching in-process client encodes validated commitments as hex. A
-		// decode or response-serialization failure is a broken fixture protocol.
+		// Validate each query commitment at the same boundary as the node API.
 		let split = m.body.split(',');
 		let mut outputs: Vec<mwc_api::ApiOutput> = vec![];
 		for o in split {
 			if o.is_empty() {
 				continue;
 			}
-			let c = mwc_util::from_hex(o).unwrap();
-			let commit = Commitment::from_vec(c)?;
-			let out = super::get_output_local(&self.chain, commit).map_err(|e| {
+			let commit: ValidatedCommitment = o.parse().map_err(|e| {
+				mwc_wallet_libwallet::Error::ClientCallback(format!("Invalid output query, {}", e))
+			})?;
+			let out = super::get_output_local(&self.chain, &commit).map_err(|e| {
 				mwc_wallet_libwallet::Error::ClientCallback(format!(
 					"Unable to get output details from chain, {}",
 					e
@@ -932,9 +930,7 @@ where
 				e
 			))
 		})?;
-		let commit_bytes = mwc_util::from_hex(&excess).unwrap();
-		let commit = pedersen::Commitment::from_vec(commit_bytes)?;
-		let k = super::get_kernel_local(self.chain.clone(), &commit, min, max);
+		let k = super::get_kernel_local(&self.chain, &excess, min, max);
 		Ok(WalletProxyMessage {
 			sender_id: "node".to_owned(),
 			dest: m.sender_id,
@@ -1239,14 +1235,11 @@ impl NodeClient for LocalWalletClient {
 	/// Retrieve output details from node.
 	fn get_outputs_from_node(
 		&self,
-		wallet_outputs: &Vec<pedersen::Commitment>,
-	) -> Result<HashMap<pedersen::Commitment, NodeOutputDetails>,mwc_wallet_libwallet::Error> {
+		wallet_outputs: &[pedersen::Commitment],
+	) -> Result<HashMap<ValidatedCommitment, NodeOutputDetails>, mwc_wallet_libwallet::Error> {
 		// The response channel and JSON body are owned by the matching handler in
 		// this fixture. Disconnect or malformed JSON means the proxy test failed.
-		let query_params: Vec<String> = wallet_outputs
-			.iter()
-			.map(|commit| commit.as_ref().to_hex())
-			.collect();
+		let query_params: Vec<String> = wallet_outputs.iter().map(ToHex::to_hex).collect();
 		let query_str = query_params.join(",");
 		let m = WalletProxyMessage {
 			sender_id: self.id.clone(),
@@ -1272,9 +1265,8 @@ impl NodeClient for LocalWalletClient {
 		let mut api_outputs = HashMap::new();
 		for out in outputs {
 			api_outputs.insert(
-				out.commit.commit(),
+				out.commit,
 				NodeOutputDetails {
-					commit: out.commit.to_hex(),
 					height: out.height,
 					mmr_index: out.mmr_index,
 				},
@@ -1285,14 +1277,13 @@ impl NodeClient for LocalWalletClient {
 
 	fn get_kernel(
 		&self,
-		excess: &pedersen::Commitment,
+		excess: &ValidatedCommitment,
 		min_height: Option<u64>,
 		max_height: Option<u64>,
 	) -> Result<Option<(TxKernel, u64, u64)>, mwc_wallet_libwallet::Error> {
 		// Once this in-process request is sent, a response-channel disconnect means
 		// the fixture worker failed and there is no meaningful fallback response.
-		let excess_hex = excess.0.as_ref().to_hex();
-		let query = kernel_request_to_json(&excess_hex, min_height, max_height).map_err(|e| {
+		let query = kernel_request_to_json(excess, min_height, max_height).map_err(|e| {
 			mwc_wallet_libwallet::Error::ClientCallback(format!(
 				"Error serializing kernel request, {}",
 				e
@@ -1338,7 +1329,7 @@ impl NodeClient for LocalWalletClient {
 		(
 			u64,
 			u64,
-			Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)>,
+			Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)>,
 		),
 		mwc_wallet_libwallet::Error,
 	> {
@@ -1372,7 +1363,7 @@ impl NodeClient for LocalWalletClient {
 		let m = r.recv().unwrap();
 		let o = output_listing_from_json(0, &m.body)?;
 
-		let mut api_outputs: Vec<(pedersen::Commitment, pedersen::RangeProof, bool, u64, u64)> =
+		let mut api_outputs: Vec<(ValidatedCommitment, pedersen::RangeProof, bool, u64, u64)> =
 			Vec::new();
 
 		for out in o.outputs {
@@ -1522,18 +1513,29 @@ mod tests {
 
 	#[test]
 	fn kernel_request_preserves_zero_height_options() {
-		let bounded = kernel_request_to_json("kernel-excess", Some(0), Some(0)).unwrap();
-		let unbounded = kernel_request_to_json("kernel-excess", None, None).unwrap();
+		use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+		use mwc_wallet_util::mwc_util::ToHex;
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let excess = secp.commit_value(1).unwrap().try_into().unwrap();
+		let bounded = kernel_request_to_json(&excess, Some(0), Some(0)).unwrap();
+		let unbounded = kernel_request_to_json(&excess, None, None).unwrap();
 
 		assert_ne!(bounded, unbounded);
+		assert_eq!(bounded, format!(r#"["{}",0,0]"#, excess.to_hex()));
 		assert_eq!(
 			kernel_request_from_json(&bounded).unwrap(),
-			("kernel-excess".to_owned(), Some(0), Some(0))
+			(excess, Some(0), Some(0))
 		);
 		assert_eq!(
 			kernel_request_from_json(&unbounded).unwrap(),
-			("kernel-excess".to_owned(), None, None)
+			(excess, None, None)
 		);
+	}
+
+	#[test]
+	fn kernel_request_rejects_invalid_commitment() {
+		let body = format!(r#"["{}",null,null]"#, "00".repeat(33));
+		assert!(kernel_request_from_json(&body).is_err());
 	}
 
 	#[test]

@@ -57,7 +57,7 @@ impl BtcNodeClient for RbfRelayClient {
 				.sum();
 			inputs - tx.output.iter().map(|output| output.value).sum::<u64>()
 		};
-		let conflicts: Vec<_> = state
+		let conflicts: Vec<(&bitcoin_lib::Txid, &BitcoinTransaction)> = state
 			.pending
 			.iter()
 			.filter(|(_, old)| {
@@ -176,12 +176,12 @@ fn check_automatic_fee_bump(input_count: usize, initial_rate: u64, allow_bump: b
 				.input
 				.iter()
 				.map(|i| i.previous_output)
-				.collect::<Vec<_>>(),
+				.collect::<Vec<bitcoin_lib::OutPoint>>(),
 			initial_tx
 				.input
 				.iter()
 				.map(|i| i.previous_output)
-				.collect::<Vec<_>>()
+				.collect::<Vec<bitcoin_lib::OutPoint>>()
 		);
 	} else {
 		assert_eq!(

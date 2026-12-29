@@ -22,12 +22,13 @@ use super::types::*;
 use super::{Error, Keychain, CURRENT_VERSION};
 use crate::swap::fsm::state::StateId;
 use crate::{NodeClient, Slate, SlateVersion, VersionedSlate};
+use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
 use mwc_wallet_util::mwc_core::libtx::{build, proof, tx_fee};
 use mwc_wallet_util::mwc_crates::chrono::{TimeZone, Utc};
 use mwc_wallet_util::mwc_crates::rand::rngs::SysRng;
 use mwc_wallet_util::mwc_crates::secp::aggsig;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-use mwc_wallet_util::mwc_crates::secp::pedersen::{Commitment, RangeProof};
+use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_keychain::{BlindSum, BlindingFactor};
 
@@ -423,7 +424,7 @@ impl SellApi {
 			keychain,
 			&mut staged_swap,
 			context,
-			commit.clone(),
+			commit,
 			proof,
 			accept_offer.lock_participant,
 		)?;
@@ -433,7 +434,7 @@ impl SellApi {
 			keychain,
 			&mut staged_swap,
 			context,
-			commit.clone(),
+			commit,
 			accept_offer.refund_participant,
 		)?;
 
@@ -844,7 +845,7 @@ impl SellApi {
 		keychain: &K,
 		swap: &mut Swap,
 		context: &Context,
-		commit: Commitment,
+		commit: ValidatedCommitment,
 		proof: RangeProof,
 		part: crate::ParticipantData,
 	) -> Result<(), Error> {
@@ -985,7 +986,7 @@ impl SellApi {
 		keychain: &K,
 		swap: &mut Swap,
 		context: &Context,
-		commit: Commitment,
+		commit: ValidatedCommitment,
 		part: crate::ParticipantData,
 	) -> Result<(), Error> {
 		let sec_key = Self::refund_tx_secret(secp, keychain, swap, context)?;
@@ -1088,7 +1089,10 @@ impl SellApi {
 		Ok(())
 	}
 
-	fn set_redeem_excess(redeem_slate: &mut Slate, excess: Commitment) -> Result<(), Error> {
+	fn set_redeem_excess(
+		redeem_slate: &mut Slate,
+		excess: ValidatedCommitment,
+	) -> Result<(), Error> {
 		redeem_slate
 			.tx_or_err_mut()?
 			.body
@@ -1099,7 +1103,7 @@ impl SellApi {
 					"SellApi::set_redeem_excess, redeem transaction kernel is missing".into(),
 				)
 			})?
-			.excess = excess;
+			.excess = Some(excess);
 		Ok(())
 	}
 

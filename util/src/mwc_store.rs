@@ -767,7 +767,7 @@ fn next_with_access<F, T>(
 where
 	F: Fn(&[u8], &[u8]) -> Result<T, Error>,
 {
-	let kv: Result<(&[u8], &[u8]), _> = if *seek {
+	let kv: Result<(&[u8], &[u8]), lmdb_zero::error::Error> = if *seek {
 		cursor.next(access)
 	} else {
 		*seek = true;

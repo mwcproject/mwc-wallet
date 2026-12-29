@@ -342,7 +342,7 @@ where
 
 	/// Confirm the expected transaction kernel. For slates finalized by the other
 	/// party, derive the excess from the complete transaction body even if the
-	/// stored excess is nonzero: it may identify an unrelated transaction. A
+	/// stored excess is present. It may identify an unrelated transaction. A
 	/// matching change output alone does not prove that the swap lock exists.
 	fn get_slate_confirmation_height(
 		&self,
@@ -365,17 +365,15 @@ where
 					"Swap confirmation requires a non-compact slate".to_string(),
 				));
 			}
-			slate.calc_excess(secp)?
+			&slate.calc_excess(secp)?
+		} else if let Some(excess) = kernel.excess.as_ref() {
+			excess
 		} else {
-			// Locally unfinished transactions have no on-chain kernel yet.
-			if kernel.excess.0.iter().all(|byte| *byte == 0) {
-				return Ok(None);
-			}
-			kernel.excess
+			return Ok(None);
 		};
 		match self
 			.node_client
-			.get_kernel(&excess, Some(slate.height), Some(max_height))?
+			.get_kernel(excess, Some(slate.height), Some(max_height))?
 		{
 			Some((_tx_kernel, height, _mmr_index)) if height <= max_height => Ok(Some(height)),
 			_ => Ok(None),

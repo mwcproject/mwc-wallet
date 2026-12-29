@@ -69,7 +69,7 @@ fn secure_salt_and_nonce() -> Result<([u8; 8], [u8; 12]), Error> {
 ///
 /// `PublicKey::mul_assign` mutates a public-key value into sensitive shared-point
 /// material, but `PublicKey` itself is `Copy` and has no zeroizing destructor.
-/// Keeping it inside `Zeroizing<MaybeUninit<_>>` lets zeroize overwrite its full
+/// Keeping it inside `Zeroizing<MaybeUninit<PublicKey>>` lets zeroize overwrite its full
 /// backing storage on every return path without requiring an invalid zero
 /// `PublicKey` value.
 ///

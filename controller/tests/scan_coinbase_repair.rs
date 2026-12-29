@@ -14,12 +14,11 @@ use impls::test_framework::{self, LocalWalletClient};
 use mwc_wallet_libwallet as libwallet;
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_crates::{
-	secp::{self, ContextFlag, Secp256k1},
+	secp::{ContextFlag, Secp256k1},
 	serde_json,
 };
 use mwc_wallet_util::{mwc_core as core, mwc_util as util};
 use std::sync::Arc;
-use util::ToHex;
 
 #[test]
 fn scan_repairs_coinbase_records_in_one_pass() {
@@ -59,7 +58,7 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 				.2
 				.into_iter()
 				.map(|out| out.output)
-				.collect::<Vec<_>>())
+				.collect::<Vec<libwallet::OutputData>>())
 		})
 		.unwrap();
 	assert_eq!(originals.len(), 20);
@@ -97,8 +96,7 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 			variant.value += 1_000_000;
 			variant.commit = Some(
 				w.calc_commit(&secp, mask, variant.value, &variant.key_id)
-					.unwrap()
-					.to_hex(),
+					.unwrap(),
 			);
 			variant.tx_log_entry = None;
 			variant.status = status;
@@ -118,8 +116,7 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 		next.value += 2_000_000;
 		next.commit = Some(
 			w.calc_commit(&secp, mask, next.value, &next.key_id)
-				.unwrap()
-				.to_hex(),
+				.unwrap(),
 		);
 		next.status = libwallet::OutputStatus::Unconfirmed;
 		next.tx_log_entry = None;
@@ -133,12 +130,7 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 		let id = batch.next_tx_log_id(root).unwrap();
 		let mut spending =
 			libwallet::TxLogEntry::new(root.clone(), libwallet::TxLogEntryType::TxSent, id);
-		spending.input_commits = vec![
-			secp::pedersen::Commitment::from_vec(
-				util::from_hex(originals[0].commit.as_ref().unwrap()).unwrap(),
-			)
-			.unwrap(),
-		];
+		spending.input_commits = vec![originals[0].commit.unwrap()];
 		spending.num_inputs = 1;
 		spending.amount_debited = originals[0].value;
 		batch.save_tx_log_entry(spending, root).unwrap();
@@ -186,13 +178,16 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 			w.get(&pending.key_id, &None).unwrap().status,
 			libwallet::OutputStatus::Unconfirmed
 		);
-		let records = w.iter().unwrap().collect::<Vec<_>>();
+		let records = w.iter().unwrap().collect::<Vec<libwallet::OutputData>>();
 		assert_eq!(records.len(), originals.len() + 1);
 		assert!(w.get(&originals[8].key_id, &Some(10_000)).is_err());
 		assert!(records
 			.iter()
 			.all(|out| out.status != libwallet::OutputStatus::Reverted));
-		let archived = w.archive_iter().unwrap().collect::<Vec<_>>();
+		let archived = w
+			.archive_iter()
+			.unwrap()
+			.collect::<Vec<libwallet::OutputData>>();
 		assert_eq!(archived.len(), 1);
 		assert_eq!(archived[0].key_id, originals[8].key_id);
 		assert_eq!(archived[0].commit, originals[8].commit);

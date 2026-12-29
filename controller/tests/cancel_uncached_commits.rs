@@ -40,7 +40,6 @@ use mwc_wallet_util::mwc_crates::chrono::Duration as ChronoDuration;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_crates::secp::ContextFlag;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::serde_json;
 use mwc_wallet_util::mwc_keychain::ExtKeychain;
 
@@ -175,7 +174,7 @@ fn cancel_with_uncached_commits(test_dir: &str) -> Result<(), mwc_wallet_control
 			// Simulate a legacy/restored database: drop every cached commit.
 			{
 				wallet_lock!(api.wallet_inst, w);
-				let outs: Vec<_> = w.iter()?.collect();
+				let outs: Vec<mwc_wallet_libwallet::OutputData> = w.iter()?.collect();
 				assert!(outs.iter().all(|o| o.commit.is_some()));
 				let mut batch = w.batch(&secp, m)?;
 				for mut out in outs {
@@ -258,7 +257,9 @@ fn cancel_rejects_unresolvable_inputs(test_dir: &str) -> Result<(), mwc_wallet_c
 			// Corrupt the tx log: add an input commitment that matches no
 			// wallet output.
 			let mut corrupted = tx.clone();
-			corrupted.input_commits.push(Commitment([9u8; 33]));
+			corrupted
+				.input_commits
+				.push(secp.commit_value(42).unwrap().try_into().unwrap());
 			{
 				wallet_lock!(api.wallet_inst, w);
 				let mut batch = w.batch(&secp, m)?;
@@ -368,7 +369,7 @@ fn cancel_rejects_output_locked_by_another_transaction(
 				.2
 				.into_iter()
 				.filter(|output| output.output.status == OutputStatus::Locked)
-				.collect::<Vec<_>>();
+				.collect::<Vec<mwc_wallet_libwallet::OutputCommitMapping>>();
 			assert!(!locked_before.is_empty());
 			assert!(
 				locked_before
@@ -434,7 +435,7 @@ fn cancel_rejects_output_locked_by_another_transaction(
 				.2
 				.into_iter()
 				.filter(|output| output.output.status == OutputStatus::Locked)
-				.collect::<Vec<_>>();
+				.collect::<Vec<mwc_wallet_libwallet::OutputCommitMapping>>();
 			assert_eq!(locked_before.len(), locked_after.len());
 			assert!(
 				locked_after
@@ -870,7 +871,7 @@ fn db_cancel_after_coinbase_deduplication() -> Result<(), mwc_wallet_controller:
 				let mut stored = w.get(&coin.key_id, &coin.mmr_index)?;
 				assert_eq!(stored.status, OutputStatus::Locked);
 				assert_eq!(stored.tx_log_entry, Some(spender_id));
-				let creators: Vec<_> = w
+				let creators: Vec<u32> = w
 					.tx_log_iter()?
 					.filter(|tx| {
 						tx.tx_type == TxLogEntryType::ConfirmedCoinbase

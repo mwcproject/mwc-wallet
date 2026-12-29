@@ -15,4 +15,4 @@
 
 mod lmdb;
 
-pub use self::lmdb::{wallet_db_exists, LMDBBackend};
+pub use self::lmdb::{read_stored_tx, wallet_db_exists, LMDBBackend};

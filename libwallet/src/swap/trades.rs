@@ -17,7 +17,7 @@ use crate::swap::types::{Context, Currency};
 use crate::swap::Swap;
 use mwc_wallet_util::file::replace_owner_only_file_with;
 use mwc_wallet_util::mwc_core::global;
-use mwc_wallet_util::mwc_crates::base64::{engine::general_purpose::STANDARD, Engine as _};
+use mwc_wallet_util::mwc_crates::base64::{engine::general_purpose::STANDARD, Engine};
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::rand::{rngs::SysRng, TryRng};
 use mwc_wallet_util::mwc_crates::ring::aead;

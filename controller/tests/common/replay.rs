@@ -67,19 +67,18 @@
 use mwc_wallet_impls::DefaultLCProvider;
 use mwc_wallet_impls::test_framework::{self, LocalWalletClient, WalletProxyHandle};
 use mwc_wallet_libwallet::{
-	Context, InitTxArgs, OutputData, OutputStatus, Slate, StoredTxLocator, TxLogEntryType,
-	WalletInst,
+	Context, InitTxArgs, OutputData, OutputStatus, Slate, StoredTxLocator, TxLogEntry,
+	TxLogEntryType, WalletInst,
 };
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_chain::Chain;
 use mwc_wallet_util::mwc_core::core::hash::Hashed;
-use mwc_wallet_util::mwc_core::core::{Committed, Transaction};
+use mwc_wallet_util::mwc_core::core::{Committed, Transaction, ValidatedCommitment};
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::mwc_keychain::ExtKeychain;
-use mwc_wallet_util::mwc_util::ZeroingString;
+use mwc_wallet_util::mwc_util::{ToHex, ZeroingString};
 use std::ops::DerefMut;
 use std::sync::Arc;
 
@@ -140,7 +139,7 @@ pub struct ReplayFixture {
 	/// Restored wallet mask.
 	pub restored_mask: Option<SecretKey>,
 	/// Commitment of the replayed receiver output ("B").
-	pub replayed_commit: Commitment,
+	pub replayed_commit: ValidatedCommitment,
 }
 
 /// Build a real replay attack on the local test chain.
@@ -278,14 +277,9 @@ pub fn build_replay(
 	// The victim receives the slate, creating receiver output B. For a compact
 	// slate the response carries exactly the receiver output and nothing else.
 	let slate_s2 = sender_client.send_tx_slate_direct("victim", &slate_s1)?;
-	let s2_outputs: Vec<Commitment> = slate_s2
-		.tx_or_err()?
-		.outputs()
-		.iter()
-		.map(|o| o.commitment())
-		.collect();
+	let s2_outputs = slate_s2.tx_or_err()?.outputs();
 	assert_eq!(s2_outputs.len(), 1);
-	let replayed_commit = s2_outputs[0];
+	let replayed_commit = s2_outputs[0].identifier.commit;
 
 	// Clone the sender's private context BEFORE the first finalization. It
 	// still carries the late-lock arguments and the sender's partial nonce and
@@ -345,7 +339,7 @@ pub fn build_replay(
 	// The victim legitimately spends B. After this is mined and refreshed, the
 	// victim's transaction history contains a confirmed transaction consuming
 	// B, which is what the history-based detection relies on.
-	let output_b_commit = output_b.commit.clone().ok_or_else(|| {
+	let output_b_commit = output_b.commit.ok_or_else(|| {
 		mwc_wallet_libwallet::Error::GenericError(
 			"replay test internal error, receiver output commitment is missing".into(),
 		)
@@ -363,7 +357,7 @@ pub fn build_replay(
 				max_outputs: 500,
 				num_change_outputs: 0,
 				selection_strategy_is_use_all: true,
-				outputs: Some(std::collections::HashSet::from([output_b_commit.clone()])),
+				outputs: Some(std::collections::HashSet::from([output_b_commit.to_hex()])),
 				ttl_blocks: None,
 				..Default::default()
 			};
@@ -472,28 +466,20 @@ pub fn build_replay(
 	let b_original = tx1
 		.outputs()
 		.iter()
-		.find(|o| o.commitment() == replayed_commit)
+		.find(|o| o.identifier.commit == replayed_commit)
 		.expect("original transaction must contain the receiver output");
 	let b_replayed = tx2
 		.outputs()
 		.iter()
-		.find(|o| o.commitment() == replayed_commit)
+		.find(|o| o.identifier.commit == replayed_commit)
 		.expect("replayed transaction must contain the identical receiver output");
 	assert_eq!(b_original, b_replayed);
 	// ... while the late locking selected fresh sender inputs, so the two
 	// transactions spend different inputs. (The reused context keeps the same
 	// sender partial nonce and excess, so the kernel itself is identical —
 	// only the input/output set and the offset change.)
-	let tx1_inputs: Vec<Commitment> = tx1
-		.inputs_committed()
-		.map_err(mwc_wallet_libwallet::Error::from)?
-		.map(|c| c.map_err(mwc_wallet_libwallet::Error::from))
-		.collect::<Result<Vec<_>, _>>()?;
-	let tx2_inputs: Vec<Commitment> = tx2
-		.inputs_committed()
-		.map_err(mwc_wallet_libwallet::Error::from)?
-		.map(|c| c.map_err(mwc_wallet_libwallet::Error::from))
-		.collect::<Result<Vec<_>, _>>()?;
+	let tx1_inputs: Vec<&ValidatedCommitment> = tx1.inputs_committed().collect();
+	let tx2_inputs: Vec<&ValidatedCommitment> = tx2.inputs_committed().collect();
 	assert!(
 		!tx1_inputs.is_empty()
 			&& !tx2_inputs.is_empty()
@@ -535,7 +521,7 @@ pub fn build_replay(
 	// Sanity: the replayed commitment is once again unspent on chain.
 	assert!(
 		chain
-			.get_unspent(replayed_commit)
+			.get_unspent(&replayed_commit)
 			.expect("chain get_unspent failed")
 			.is_some(),
 		"the replay must return the spent commitment to the UTXO set"
@@ -584,7 +570,7 @@ pub fn assert_defensive_self_spend_is_created_once(
 		None,
 		|api, m| {
 			let (_, _, txs) = api.retrieve_txs(m, false, None, None, None, None)?;
-			let defensive_senders: Vec<_> = txs
+			let defensive_senders: Vec<&TxLogEntry> = txs
 				.iter()
 				.filter(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
@@ -654,7 +640,7 @@ pub fn assert_defensive_self_spend_is_created_once(
 		None,
 		|api, m| {
 			let (_, _, txs) = api.retrieve_txs(m, false, None, None, None, None)?;
-			let defensive_senders: Vec<_> = txs
+			let defensive_senders: Vec<&TxLogEntry> = txs
 				.iter()
 				.filter(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
@@ -808,7 +794,7 @@ pub fn assert_cancelled_defensive_self_spend_is_recreated(
 				.expect("the cancelled defensive sender record must remain visible");
 			assert!(original.is_cancelled_reverted());
 
-			let active_senders: Vec<_> = txs
+			let active_senders: Vec<&TxLogEntry> = txs
 				.iter()
 				.filter(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
@@ -871,13 +857,10 @@ pub fn assert_defensive_self_spend_lifecycle(
 		);
 		pool[0].clone()
 	};
-	let defensive_inputs: Vec<Commitment> = defensive_tx
-		.inputs_committed()
-		.map_err(mwc_wallet_libwallet::Error::from)?
-		.map(|c| c.map_err(mwc_wallet_libwallet::Error::from))
-		.collect::<Result<Vec<_>, _>>()?;
 	assert!(
-		defensive_inputs.contains(&fixture.replayed_commit),
+		defensive_tx
+			.inputs_committed()
+			.any(|input| input == &fixture.replayed_commit),
 		"the defensive self-spend must use the replayed commitment as an input"
 	);
 	assert_eq!(
@@ -885,8 +868,8 @@ pub fn assert_defensive_self_spend_lifecycle(
 		1,
 		"the defensive self-spend must produce a single output (amount minus fee, no change)"
 	);
-	let defensive_output_commit = defensive_tx.outputs()[0].commitment();
-	let defensive_kernel = defensive_tx.kernels()[0].excess;
+	let defensive_output_commit = defensive_tx.outputs()[0].identifier.commit;
+	let defensive_kernel = defensive_tx.kernels()[0].validated_excess().unwrap();
 
 	// Mine the defensive transaction.
 	test_framework::award_blocks_to_wallet(
@@ -914,7 +897,7 @@ pub fn assert_defensive_self_spend_lifecycle(
 	assert!(
 		fixture
 			.chain
-			.get_unspent(fixture.replayed_commit)
+			.get_unspent(&fixture.replayed_commit)
 			.expect("chain get_unspent failed")
 			.is_none(),
 		"the defensive self-spend must remove the replayed commitment from the UTXO set"
@@ -922,7 +905,7 @@ pub fn assert_defensive_self_spend_lifecycle(
 	assert!(
 		fixture
 			.chain
-			.get_unspent(defensive_output_commit)
+			.get_unspent(&defensive_output_commit)
 			.expect("chain get_unspent failed")
 			.is_some(),
 		"the defensive self-spend output must be unspent on chain"
@@ -966,7 +949,7 @@ pub fn assert_defensive_self_spend_lifecycle(
 					&& t.confirmed && t
 					.input_commits
 					.contains(&fixture.replayed_commit)
-					&& t.kernel_excess == Some(defensive_kernel)),
+					&& t.kernel_excess.as_ref() == Some(defensive_kernel)),
 				"a confirmed TxSent for the defensive self-spend must exist"
 			);
 			Ok(())

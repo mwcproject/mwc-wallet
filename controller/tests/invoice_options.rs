@@ -26,7 +26,8 @@ use mwc_wallet_libwallet::api_impl::owner;
 use mwc_wallet_libwallet::proof::proofaddress::ProvableAddress;
 use mwc_wallet_libwallet::types::TxSession;
 use mwc_wallet_libwallet::{
-	Error, InitTxArgs, IssueInvoiceTxArgs, OutputStatus, SlatePurpose, SlateVersion, VersionedSlate,
+	Error, InitTxArgs, IssueInvoiceTxArgs, OutputCommitMapping, OutputData, OutputStatus,
+	SlatePurpose, SlateVersion, VersionedSlate,
 };
 use mwc_wallet_util::Mutex;
 use mwc_wallet_util::mwc_core::consensus::MWC_FIRST_GROUP_REWARD;
@@ -129,7 +130,7 @@ fn invoice_options_test_impl(
 		};
 		let (updated, height, outputs_before) = payer.retrieve_outputs(mask, false, true, None)?;
 		assert!(updated);
-		let eligible: Vec<_> = outputs_before
+		let eligible: Vec<&OutputCommitMapping> = outputs_before
 			.iter()
 			.filter(|o| o.output.eligible_to_spend(height, 2))
 			.collect();
@@ -137,19 +138,20 @@ fn invoice_options_test_impl(
 		// and other eligible coins exist to catch an unrestricted fallback.
 		assert!(eligible.len() > 2);
 		assert!(eligible.iter().all(|o| o.output.value == invoice.amount));
-		let selected: HashSet<_> = eligible.iter().take(2).map(|o| o.commit.to_hex()).collect();
+		let selected: HashSet<String> =
+			eligible.iter().take(2).map(|o| o.commit.to_hex()).collect();
 		let mut args = InitTxArgs {
 			amount: invoice.amount,
 			minimum_confirmations: 2,
 			selection_strategy_is_use_all: true,
 			..Default::default()
 		};
-		let snapshot = || -> Result<_, Error> {
+		let snapshot = || -> Result<(u32, Vec<OutputData>, usize), Error> {
 			wallet_inst!(payer_wallet, w);
 			let parent = w.parent_key_id();
 			Ok((
 				w.current_child_index(&parent)?,
-				w.iter()?.collect::<Vec<_>>(),
+				w.iter()?.collect::<Vec<OutputData>>(),
 				w.tx_log_iter()?.count(),
 			))
 		};
@@ -262,13 +264,11 @@ fn invoice_options_test_impl(
 		let (paid, _, _) =
 			issuer.decrypt_versioned_slate(issuer_mask.as_ref(), rpc_process(args)?)?;
 		assert_eq!(paid.fee, approved_fee);
-		let actual: HashSet<_> = paid
+		let actual: HashSet<String> = paid
 			.tx_or_err()?
 			.inputs()
-			.to_commit_wrappers(0)
-			.map_err(Error::from)?
-			.iter()
-			.map(|input| input.commitment().to_hex())
+			.validated_commitments()
+			.map(|input| input.to_hex())
 			.collect();
 		assert_eq!(actual, selected);
 		assert!(

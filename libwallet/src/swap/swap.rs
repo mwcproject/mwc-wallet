@@ -20,7 +20,7 @@ use super::{Error, Keychain};
 use crate::swap::fsm::state::StateId;
 use crate::{NodeClient, SecondaryFeeUnits, Slate};
 use mwc_wallet_util::mwc_core::core::{
-	transaction as tx, CommitWrapper, Inputs, KernelFeatures, OutputIdentifier, TxKernel, Weighting,
+	transaction as tx, Inputs, KernelFeatures, TxKernel, ValidatedCommitment, Weighting,
 };
 use mwc_wallet_util::mwc_core::libtx::secp_ser;
 use mwc_wallet_util::mwc_core::ser as core_ser;
@@ -29,7 +29,7 @@ use mwc_wallet_util::mwc_crates::chrono::{DateTime, Utc};
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::secp;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
-use mwc_wallet_util::mwc_crates::secp::pedersen::{Commitment, RangeProof};
+use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
 use mwc_wallet_util::mwc_crates::secp::{AggSigSignature, Secp256k1};
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
@@ -502,7 +502,7 @@ pub struct Swap {
 pub(super) struct RedeemTxFields {
 	pub(super) pub_nonce_sum: PublicKey,
 	pub(super) pub_blind_sum: PublicKey,
-	pub(super) tx_excess: Commitment,
+	pub(super) tx_excess: ValidatedCommitment,
 	pub(super) message: secp::Message,
 }
 
@@ -695,7 +695,7 @@ impl Swap {
 				.tx_or_err()?
 				.outputs()
 				.iter()
-				.any(|o| o.commitment() == parent && !o.is_coinbase())
+				.any(|o| o.identifier.commit == parent && !o.is_coinbase())
 		{
 			return Err(Error::InvalidMessageData(
 				"Refund must spend only its negotiated lock output".into(),
@@ -999,7 +999,7 @@ impl Swap {
 				error
 			))
 		})?;
-		let tx_excess_public = tx_excess.to_pubkey(secp).map_err(|error| {
+		let tx_excess_public = tx_excess.as_ref().to_pubkey(secp).map_err(|error| {
 			Error::InvalidMessageData(format!(
 				"Redeem slate transaction excess is invalid: {}",
 				error
@@ -1024,17 +1024,16 @@ impl Swap {
 		&self,
 		node_client: &C,
 	) -> Result<Option<(TxKernel, u64)>, Error> {
-		let excess = &self
+		let kernel = self
 			.redeem_slate
 			.slate
 			.tx_or_err()?
 			.kernels()
-			.get(0)
-			.ok_or(Error::UnexpectedAction(
-				"Swap Fn find_redeem_kernel() redeem slate is not initialized, not found kernel"
-					.to_string(),
-			))?
-			.excess;
+			.first()
+			.ok_or_else(|| Error::UnexpectedAction("Missing redeem slate kernel".into()))?;
+		let Some(excess) = kernel.excess.as_ref() else {
+			return Ok(None);
+		};
 
 		let res = node_client
 			.get_kernel(excess, None, None)?
@@ -1058,7 +1057,7 @@ impl Swap {
 				let hash = commitment.hash()?;
 				Ok(hash.to_secret_key(secp)?)
 			})
-			.collect::<Result<_, _>>()?;
+			.collect::<Result<Vec<SecretKey>, super::multisig::Error>>()?;
 		if hashed_nonces.len() != 2 {
 			return Err(super::multisig::Error::MultiSigIncomplete.into());
 		}
@@ -1553,19 +1552,18 @@ impl ser::Readable for Swap {
 }*/
 
 /// Add an input to a tx at the appropriate position
-pub fn tx_add_input(context_id: u32, slate: &mut Slate, commit: Commitment) -> Result<(), Error> {
+pub fn tx_add_input(
+	context_id: u32,
+	slate: &mut Slate,
+	commit: ValidatedCommitment,
+) -> Result<(), Error> {
 	match &mut slate.tx_or_err_mut()?.body.inputs {
 		Inputs::FeaturesAndCommit(inputs) => {
-			let input = tx::Input {
-				features: tx::OutputFeatures::Plain,
-				commit,
-			};
-			inputs.push(input);
+			inputs.push(tx::Input::new(tx::OutputFeatures::Plain, commit));
 			core_ser::sort_by_hash(context_id, inputs)?;
 		}
 		Inputs::CommitOnly(commits) => {
-			let cmt = CommitWrapper::from(commit);
-			commits.push(cmt);
+			commits.push(commit);
 			core_ser::sort_by_hash(context_id, commits)?;
 		}
 	}
@@ -1576,16 +1574,10 @@ pub fn tx_add_input(context_id: u32, slate: &mut Slate, commit: Commitment) -> R
 pub fn tx_add_output(
 	context_id: u32,
 	slate: &mut Slate,
-	commit: Commitment,
+	commit: ValidatedCommitment,
 	proof: RangeProof,
 ) -> Result<(), Error> {
-	let output = tx::Output {
-		identifier: OutputIdentifier {
-			features: tx::OutputFeatures::Plain,
-			commit,
-		},
-		proof,
-	};
+	let output = tx::Output::new(tx::OutputFeatures::Plain, commit, proof);
 	let outputs = &mut slate.tx_or_err_mut()?.body.outputs;
 	outputs.push(output);
 	core_ser::sort_by_hash(context_id, outputs)?;
@@ -1784,7 +1776,7 @@ mod swap_ingress_validation_tests {
 		let (swap, slate, secp) = redeem_fixture();
 		let fields = swap.redeem_tx_fields(0, &slate, &secp).unwrap();
 		assert_eq!(
-			fields.tx_excess.to_pubkey(&secp).unwrap(),
+			fields.tx_excess.as_ref().to_pubkey(&secp).unwrap(),
 			fields.pub_blind_sum
 		);
 		assert_eq!(fields.message, slate.msg_to_sign(0).unwrap());

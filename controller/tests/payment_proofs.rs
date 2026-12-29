@@ -160,7 +160,7 @@ fn payment_proofs_test_impl(
 						.participant_data
 						.iter()
 						.map(|p| p.id)
-						.collect::<Vec<_>>(),
+						.collect::<Vec<u64>>(),
 					vec![1, 0]
 				);
 				sender_api.finalize_tx(
@@ -230,8 +230,7 @@ fn payment_proofs_test_impl(
 				for j in 0..sz + 1 {
 					if proof_verify.outputs[i]
 						== slate.tx.as_ref().unwrap().body.outputs[j]
-							.identifier
-							.commit
+							.commitment()
 							.to_hex()
 					{
 						found = true;
@@ -242,7 +241,10 @@ fn payment_proofs_test_impl(
 			}
 			assert_eq!(
 				proof_verify.kernel,
-				slate.tx.as_ref().unwrap().body.kernels[0].excess.to_hex()
+				slate.tx.as_ref().unwrap().body.kernels[0]
+					.validated_excess()
+					.unwrap()
+					.to_hex()
 			);
 			Ok(())
 		},
@@ -512,7 +514,10 @@ fn payment_proofs_tor_test_impl(test_dir: &str) -> Result<(), mwc_wallet_control
 			assert_eq!(proof_verify.amount, slate.amount);
 			assert_eq!(
 				proof_verify.kernel,
-				slate.tx.as_ref().unwrap().body.kernels[0].excess.to_hex()
+				slate.tx.as_ref().unwrap().body.kernels[0]
+					.validated_excess()
+					.unwrap()
+					.to_hex()
 			);
 
 			// A legacy Tor proof (no sender attestation) must still verify,

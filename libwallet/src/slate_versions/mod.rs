@@ -18,7 +18,7 @@
 //! Versions earlier than V2 are removed for the 2.0.0 release, but versioning code
 //! remains for future needs
 
-use crate::slate::{Slate, SlateCtx};
+use crate::slate::Slate;
 use crate::slate_versions::v2::SlateV2;
 use crate::slate_versions::v3::SlateV3;
 use crate::slatepack::SlatePurpose;
@@ -221,19 +221,15 @@ impl VersionedSlate {
 		slate: &Slate,
 		version: SlateVersion,
 	) -> Result<VersionedSlate, Error> {
-		let sl_ctx = SlateCtx {
-			slate: slate.clone(),
-			network_name: Some(global::get_network_name(context_id)),
-		};
+		let network = Some(global::get_network_name(context_id));
 		match version {
-			SlateVersion::SP => return Err(Error::GenericError("Slate is encrypted".to_string())),
-			SlateVersion::V3B | SlateVersion::V3 => Ok(VersionedSlate::V3((&sl_ctx).into())),
-			// Left here as a reminder of what needs to be inserted on
-			// the release of a new slate
+			SlateVersion::SP => Err(Error::GenericError("Slate is encrypted".to_string())),
+			SlateVersion::V3B | SlateVersion::V3 => {
+				Ok(VersionedSlate::V3(SlateV3::from_slate(slate, network)))
+			}
 			SlateVersion::V2 => {
-				let s = SlateV3::from(&sl_ctx);
-				let s = SlateV2::try_from(&s)?;
-				Ok(VersionedSlate::V2(s))
+				let v3 = SlateV3::from_slate(slate, network);
+				Ok(VersionedSlate::V2(SlateV2::try_from(&v3)?))
 			}
 		}
 	}
@@ -314,6 +310,22 @@ mod tests {
 		let slate = Slate::blank(2, false).unwrap();
 		let versioned = VersionedSlate::into_version_plain(0, &slate, SlateVersion::V2).unwrap();
 		serde_json::to_value(versioned).unwrap()
+	}
+
+	#[test]
+	fn plain_slate_context_preserves_network_and_height_lock() {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let mut slate = Slate::blank(2, false).unwrap();
+		slate.height = 40;
+		slate.set_lock_height(42).unwrap();
+		for version in [SlateVersion::V2, SlateVersion::V3, SlateVersion::V3B] {
+			let plain = VersionedSlate::into_version_plain(0, &slate, version).unwrap();
+			let encoded = serde_json::to_value(plain).unwrap();
+			let ctx: SlateCtx = serde_json::from_value(encoded).unwrap();
+			assert_eq!(ctx.network_name, Some(global::get_network_name(0)));
+			assert_eq!(ctx.slate.id, slate.id);
+			assert_eq!(ctx.slate.get_lock_height_check().unwrap(), 42);
+		}
 	}
 
 	#[test]

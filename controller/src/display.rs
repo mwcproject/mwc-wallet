@@ -82,7 +82,7 @@ pub fn outputs(
 	]);
 
 	for m in outputs {
-		let commit = format!("{}", m.commit.as_ref().to_hex());
+		let commit = m.commit.to_hex();
 		let index = match m.output.mmr_index {
 			None => "None".to_owned(),
 			Some(t) => t.to_string(),
@@ -258,7 +258,7 @@ where
 		None => "None".to_owned(),
 	};
 	let kernel_excess = match t.kernel_excess {
-		Some(e) => e.0.as_ref().to_hex(),
+		Some(e) => e.to_hex(),
 		None => "None".to_owned(),
 	};
 	let payment_proof = if has_proof(t)? {

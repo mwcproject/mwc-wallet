@@ -38,8 +38,8 @@ use crate::{
 	wallet_lock, OutputData, OutputStatus, Slate, SwapStartArgs, TxLogEntry,
 	TxLogEntryType, WalletBackend, WalletInst, WalletLCProvider,
 };
-use mwc_wallet_util::mwc_core::core::Committed;
-use mwc_wallet_util::mwc_core::{self, core, global};
+use mwc_wallet_util::mwc_core::core::{Committed, ValidatedCommitment};
+use mwc_wallet_util::mwc_core::{self, core, global, ser};
 use mwc_wallet_util::mwc_crates::chrono::Utc;
 use mwc_wallet_util::mwc_crates::log::{debug, info, warn};
 use mwc_wallet_util::mwc_crates::rand::{rngs::SysRng, TryRng};
@@ -443,7 +443,7 @@ fn check_offer_admission(
 	secp: &Secp256k1,
 	incoming_swap_id: &str,
 	incoming_content_fingerprint: &str,
-	incoming_lock_inputs: Option<&HashSet<String>>,
+	incoming_lock_inputs: Option<&HashSet<ValidatedCommitment>>,
 	authenticated_sender: Option<&str>,
 	skey: &SecretKey,
 ) -> Result<(), Error> {
@@ -483,10 +483,9 @@ fn check_offer_admission(
 				.lock_slate
 				.slate
 				.tx_or_err()?
-				.inputs_committed()?
+				.inputs_committed()
 			{
-				let existing_commit = to_hex(&input?.0);
-				if incoming_lock_inputs.contains(&existing_commit) {
+				if incoming_lock_inputs.contains(input) {
 					return Err(Error::InvalidMessageData(format!(
 						"Swap offer {} reuses MWC lock input of active trade {}",
 						incoming_swap_id, existing_swap_id
@@ -1213,7 +1212,7 @@ fn validate_imported_btc_recovery(existing: &BtcData, imported: &BtcData) -> Res
 	// a later spend can hide them from listunspent. Compare their complete records
 	// too, and retain every redemption hash even when retries or fee replacements
 	// move it between the current transaction and candidate history.
-	let imported_hashes: HashSet<_> = imported
+	let imported_hashes: HashSet<mwc_wallet_util::bitcoin_hashes::sha256d::Hash> = imported
 		.redeem_tx
 		.iter()
 		.chain(&imported.redeem_tx_candidates)
@@ -1766,13 +1765,9 @@ where
 	}
 	// Reading all swaps. We need to exclude
 
-	let mut outs: HashMap<String, u64> = outputs
-		.iter()
-		.map(|o| match &o.output.commit {
-			Some(commit) => Some((commit.clone(), o.output.value)),
-			None => None,
-		})
-		.flatten()
+	let mut outs: HashMap<ValidatedCommitment, u64> = outputs
+		.into_iter()
+		.filter_map(|o| Some((o.output.commit?, o.output.value)))
 		.collect();
 
 	// Release the wallet mutex before acquiring any swap trade lock.
@@ -1800,7 +1795,13 @@ where
 	let explicitly_selected_outputs = params
 		.outputs
 		.as_ref()
-		.map(|outputs| outputs.iter().cloned().collect::<HashSet<_>>());
+		.map(|outputs| {
+			outputs
+				.iter()
+				.map(|hex| hex.parse())
+				.collect::<Result<HashSet<ValidatedCommitment>, ser::Error>>()
+		})
+		.transpose()?;
 	if let Some(outputs_to_use) = &explicitly_selected_outputs {
 		outs.retain(|k, _| outputs_to_use.contains(k));
 	}
@@ -1826,18 +1827,18 @@ where
 
 		if !swap.state.is_final_state() {
 			if swap.is_seller() {
-				for inp in swap.lock_slate.slate.tx_or_err()?.inputs_committed()? {
-					let in_commit = to_hex(&inp?.0);
+				for inp in swap.lock_slate.slate.tx_or_err()?.inputs_committed() {
 					if explicitly_selected_outputs
 						.as_ref()
-						.is_some_and(|outputs| outputs.contains(&in_commit))
+						.is_some_and(|outputs| outputs.contains(inp))
 					{
 						return Err(Error::Generic(format!(
 							"Requested MWC output {} is already reserved by active swap {}",
-							in_commit, sw_id
+							to_hex(inp.as_bytes()),
+							sw_id
 						)));
 					}
-					if let Some(amount) = outs.remove(&in_commit) {
+					if let Some(amount) = outs.remove(inp) {
 						swap_reserved_amount =
 							swap_reserved_amount.checked_add(amount).ok_or_else(|| {
 								Error::DataOverflow(format!(
@@ -1887,7 +1888,7 @@ where
 		}
 	}
 
-	let outputs: HashSet<String> = outs.keys().map(|k| k.clone()).collect();
+	let outputs: HashSet<ValidatedCommitment> = outs.into_keys().collect();
 	let secondary_amount = secondary_currency.amount_from_hr_string(&params.secondary_amount)?;
 
 	let (mut swap_api, effective_eth_contracts) = match secondary_currency.is_btc_family() {
@@ -3549,7 +3550,7 @@ where
 			.kernels()
 			.first()
 			.ok_or_else(|| Error::Generic("Swap lock transaction has no kernel".into()))?;
-		if entry.kernel_excess != Some(kernel.excess) {
+		if entry.kernel_excess.as_ref() != Some(kernel.validated_excess()?) {
 			return Err(Error::Generic(
 				"Swap lock wallet record has a different kernel".into(),
 			));
@@ -3581,7 +3582,7 @@ where
 	K: Keychain + 'a,
 {
 	// Checking if transaction is already created.
-	let kernel = &swap
+	let kernel_excess = swap
 		.lock_slate
 		.slate
 		.tx_or_err()?
@@ -3589,13 +3590,13 @@ where
 		.kernels
 		.first()
 		.ok_or_else(|| Error::Generic("Swap lock transaction has no kernel".to_string()))?
-		.excess;
+		.validated_excess()?;
 	let seller_context = context.unwrap_seller()?;
 	if !wallet.tx_log_iter()?.any(|tx| {
 		!tx.is_cancelled()
 			&& tx.parent_key_id == seller_context.parent_key_id
 			&& tx.tx_slate_id == Some(swap.lock_slate.slate.id)
-			&& tx.kernel_excess.as_ref() == Some(kernel)
+			&& tx.kernel_excess.as_ref() == Some(kernel_excess)
 	}) {
 		// Transaction doesn't exist, let's create it and lock the outputs.
 		let slate_context = crate::types::Context::from_send_slate(
@@ -4060,16 +4061,16 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let kernel = &slate
+	let kernel_excess = slate
 		.tx_or_err()?
 		.body
 		.kernels
 		.first()
 		.ok_or_else(|| Error::Generic("Swap receive transaction has no kernel".to_string()))?
-		.excess;
+		.validated_excess()?;
 	if wallet
 		.tx_log_iter()?
-		.any(|tx| tx.kernel_excess.map(|commit| commit == *kernel).unwrap_or(false))
+		.any(|tx| tx.kernel_excess.as_ref() == Some(kernel_excess))
 	{
 		return Ok(());
 	}
@@ -4100,31 +4101,20 @@ where
 	K: Keychain + 'a,
 {
 	let transaction = slate.tx_or_err()?;
-	if transaction.body.kernels.len() != 1 {
+	let [kernel] = transaction.kernels() else {
 		return Err(Error::Generic(format!(
 			"Swap receive transaction must have exactly one kernel, found {}",
-			transaction.body.kernels.len()
+			transaction.kernels().len()
 		)));
-	}
-	if transaction.body.outputs.len() != 1 {
+	};
+	let [output] = transaction.outputs() else {
 		return Err(Error::Generic(format!(
 			"Swap receive transaction must have exactly one output, found {}",
-			transaction.body.outputs.len()
+			transaction.outputs().len()
 		)));
-	}
-	let output_commits = transaction
-		.outputs_committed()?
-		.collect::<Result<Vec<_>, _>>()?;
-	let output_commit = output_commits.first().ok_or_else(|| {
-		Error::Generic("Swap receive transaction output commitment is missing".to_string())
-	})?;
-	let output_commit_hex = to_hex(&output_commit.0);
-	let kernel_excess = transaction
-		.body
-		.kernels
-		.first()
-		.ok_or_else(|| Error::Generic("Swap receive transaction kernel is missing".to_string()))?
-		.excess;
+	};
+	let output_commit = output.identifier.commit;
+	let kernel_excess = kernel.validated_excess()?;
 	let child_index = output_key_id.to_path()?.last_path_index()?;
 
 	let mut batch = wallet.batch(secp, keychain_mask)?;
@@ -4136,10 +4126,10 @@ where
 	t.amount_credited = slate.amount;
 	t.address = Some(tx_name);
 	t.num_outputs = 1;
-	t.output_commits = output_commits;
+	t.output_commits = vec![output_commit];
 	t.messages = None;
 	t.ttl_cutoff_height = None;
-	t.kernel_excess = Some(kernel_excess);
+	t.kernel_excess = Some(*kernel_excess);
 	t.kernel_lookup_min_height = Some(slate.height);
 	batch.save_tx_log_entry(t, parent_key_id)?;
 
@@ -4149,7 +4139,7 @@ where
 		key_id: output_key_id.clone(),
 		mmr_index: None,
 		n_child: child_index,
-		commit: Some(output_commit_hex),
+		commit: Some(output_commit),
 		value: slate.amount,
 		status: OutputStatus::Unconfirmed,
 		height: slate.height,
@@ -4601,7 +4591,7 @@ where
 		_ => None,
 	};
 
-	// Hex-encoded MWC lock input commitments of an incoming offer. The
+	// Validated MWC lock input commitments of an incoming offer. The
 	// creation-lock admission check uses them to reject offers that reuse
 	// inputs of an active trade under a fresh UUID.
 	let offer_lock_inputs = match &statically_validated_offer {
@@ -5505,11 +5495,11 @@ mod marketplace_tests {
 			.lock_slate
 			.slate
 			.tx_or_err()?
-			.inputs_committed()?
-			.map(|input| input.map(|commit| to_hex(&commit.0)))
-			.collect::<Result<HashSet<_>, _>>()?;
+			.inputs_committed()
+			.copied()
+			.collect::<HashSet<ValidatedCommitment>>();
 		assert!(!stored_inputs.is_empty());
-		let fresh_inputs = HashSet::from([to_hex(&secp.commit_value(1)?.0)]);
+		let fresh_inputs = HashSet::from([ValidatedCommitment::new(&secp, secp.commit_value(1)?)?]);
 		assert!(fresh_inputs.is_disjoint(&stored_inputs));
 		let sender_secret = SecretKey::from_slice(&secp, &[86; 32])?;
 		let sender = ProvableAddress::from_pub_key(
@@ -5520,7 +5510,7 @@ mod marketplace_tests {
 		let creation_lock = trades::get_swap_creation_lock(context_id);
 		let creation_guard = creation_lock.lock();
 		store_marketplace_test_swap(context_id, &context, &existing, &skey)?;
-		let check_admission = |fingerprint: &str, inputs: &HashSet<String>| {
+		let check_admission = |fingerprint: &str, inputs: &HashSet<ValidatedCommitment>| {
 			check_offer_admission(
 				context_id,
 				&secp,

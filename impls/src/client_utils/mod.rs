@@ -17,6 +17,7 @@ mod client;
 pub mod json_rpc;
 
 pub use client::Client;
+pub(crate) use client::Error as ClientError;
 
 use mwc_wallet_libwallet::types::bounded_escape_for_display;
 use mwc_wallet_util::mwc_crates::url::Url;

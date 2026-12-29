@@ -15,7 +15,7 @@
 use super::error::Error;
 use crate::swap::ser::*;
 use mwc_wallet_util::mwc_core::core::{
-	Input as TxInput, Output as TxOutput, OutputFeatures, OutputIdentifier,
+	Input as TxInput, Output as TxOutput, OutputFeatures, ValidatedCommitment,
 };
 use mwc_wallet_util::mwc_core::libtx::secp_ser;
 use mwc_wallet_util::mwc_crates::blake2_rfc::blake2b::blake2b;
@@ -88,9 +88,10 @@ impl Builder {
 			return Err(Error::ParticipantOrdering);
 		}
 		let partial_pubkey = PublicKey::from_secret_key(secp, secret_key)?;
-		let partial_commitment = Commitment::from_pubkey(secp, &partial_pubkey)?;
+		let partial_commitment =
+			ValidatedCommitment::new(secp, Commitment::from_pubkey(secp, &partial_pubkey)?)?;
 		self.participants.push(if self.commit_reveal {
-			ParticipantData::new_commit(partial_commitment)?
+			ParticipantData::new_commit(&partial_commitment)?
 		} else {
 			ParticipantData::new_revealed(partial_commitment)
 		});
@@ -215,7 +216,8 @@ impl Builder {
 		}
 
 		let partial_pubkey = PublicKey::from_secret_key(secp, secret_key)?;
-		let partial_commitment = Commitment::from_pubkey(secp, &partial_pubkey)?;
+		let partial_commitment =
+			ValidatedCommitment::new(secp, Commitment::from_pubkey(secp, &partial_pubkey)?)?;
 		self.participants
 			.get_mut(self.participant_id)
 			.ok_or(Error::ParticipantDoesntExist)?
@@ -262,7 +264,7 @@ impl Builder {
 		let mut t_1 = self.sum_t_1(secp)?;
 		let mut t_2 = self.sum_t_2(secp)?;
 		let mut tau_x = SecretKey([0; SECRET_KEY_SIZE]);
-		let commit = self.commit(secp)?;
+		let commit = self.sum_commitments(secp)?;
 		secp.bullet_proof_multisig(
 			self.amount,
 			blind.clone(),
@@ -288,7 +290,7 @@ impl Builder {
 		let mut t_1 = self.sum_t_1(secp)?;
 		let mut t_2 = self.sum_t_2(secp)?;
 		let mut tau_x = self.sum_tau_x(secp)?;
-		let commit = self.commit(secp)?;
+		let commit = self.sum_commitments(secp)?;
 		let proof = secp
 			.bullet_proof_multisig(
 				self.amount,
@@ -310,29 +312,31 @@ impl Builder {
 
 	/// Multisig as commit
 	pub fn as_input(&self, secp: &Secp256k1) -> Result<TxInput, Error> {
-		Ok(TxInput {
-			features: OutputFeatures::Plain,
-			commit: self.commit(secp)?,
-		})
+		let commit = self.commit(secp)?;
+		Ok(TxInput::new(OutputFeatures::Plain, commit))
 	}
 
 	/// Multisig as output
 	pub fn as_output(&self, secp: &mut Secp256k1, blind: &SecretKey) -> Result<TxOutput, Error> {
-		Ok(TxOutput {
-			identifier: OutputIdentifier {
-				features: OutputFeatures::Plain,
-				commit: self.commit(secp)?,
-			},
-			proof: self.finalize(secp, blind)?,
-		})
+		let commit = self.commit(secp)?;
+		Ok(TxOutput::new(
+			OutputFeatures::Plain,
+			commit,
+			self.finalize(secp, blind)?,
+		))
 	}
 
 	/// Build a commitment with initialized multisig
-	pub fn commit(&self, secp: &Secp256k1) -> Result<Commitment, Error> {
+	pub fn commit(&self, secp: &Secp256k1) -> Result<ValidatedCommitment, Error> {
+		ValidatedCommitment::new(secp, self.sum_commitments(secp)?).map_err(Error::from)
+	}
+
+	fn sum_commitments(&self, secp: &Secp256k1) -> Result<Commitment, Error> {
 		let mut partial_commitments: Vec<Commitment> = self
 			.participants
 			.iter()
-			.filter_map(|p| p.partial_commitment.clone())
+			.filter_map(|p| p.partial_commitment.as_ref())
+			.map(ValidatedCommitment::commitment)
 			.collect();
 
 		if partial_commitments.len() != self.num_participants {
@@ -406,13 +410,12 @@ pub struct ParticipantData {
 	#[serde(skip_serializing_if = "Option::is_none", default)]
 	partial_commitment_hash: Option<Hash>,
 	#[serde(
-		serialize_with = "option_commit_to_hex",
 		deserialize_with = "option_commit_from_hex",
 		skip_serializing_if = "Option::is_none",
 		default
 	)]
 	/// Commit (revealed case)
-	pub partial_commitment: Option<Commitment>,
+	pub partial_commitment: Option<ValidatedCommitment>,
 	#[serde(
 		serialize_with = "option_pubkey_to_hex",
 		deserialize_with = "option_pubkey_from_hex",
@@ -451,11 +454,10 @@ impl ParticipantData {
 			return Err(Error::Round1Missing);
 		}
 
-		// Commitment::from_vec only enforces the encoded length. Parse the peer's
-		// bytes with libsecp and round-trip them before the caller allocates any
-		// durable wallet child keys. Invalid peer data remains deterministic, while
-		// unexpected local secp failures keep their structured source.
+		// The commitment encoding is already validated. Round one also requires
+		// that it round-trip through the participant public key.
 		let partial_pubkey = partial_commitment
+			.as_ref()
 			.to_pubkey(secp)
 			.map_err(|error| match error {
 				secp::Error::InvalidCommit | secp::Error::InvalidPublicKey => {
@@ -465,14 +467,14 @@ impl ParticipantData {
 			})?;
 		let canonical_commitment =
 			Commitment::from_pubkey(secp, &partial_pubkey).map_err(Error::Secp)?;
-		if canonical_commitment != *partial_commitment {
+		if &canonical_commitment != partial_commitment.as_ref() {
 			return Err(Error::ParticipantCommitmentInvalid);
 		}
 		Ok(())
 	}
 
 	/// Build from commitment as not revealed
-	pub fn new_commit(partial_commitment: Commitment) -> Result<Self, Error> {
+	pub fn new_commit(partial_commitment: &ValidatedCommitment) -> Result<Self, Error> {
 		Ok(ParticipantData {
 			partial_commitment_hash: Some(partial_commitment.hash()?),
 			partial_commitment: None,
@@ -483,7 +485,7 @@ impl ParticipantData {
 	}
 
 	/// Build from commitment as revealed
-	pub fn new_revealed(partial_commitment: Commitment) -> Self {
+	pub fn new_revealed(partial_commitment: ValidatedCommitment) -> Self {
 		ParticipantData {
 			partial_commitment_hash: None,
 			partial_commitment: Some(partial_commitment),
@@ -510,10 +512,7 @@ impl ParticipantData {
 
 	/// Convert this to revealed
 	pub fn new_foreign_reveal(&self) -> Result<Self, Error> {
-		let commit = self
-			.partial_commitment
-			.clone()
-			.ok_or(Error::ParticipantInvalid)?;
+		let commit = self.partial_commitment.ok_or(Error::ParticipantInvalid)?;
 		Ok(ParticipantData {
 			partial_commitment_hash: None,
 			partial_commitment: Some(commit),
@@ -524,10 +523,10 @@ impl ParticipantData {
 	}
 
 	/// Check if partial_commitment match the hash
-	fn reveal(&mut self, partial_commitment: &Commitment) -> Result<(), Error> {
+	fn reveal(&mut self, partial_commitment: &ValidatedCommitment) -> Result<(), Error> {
 		let hash = self.partial_commitment_hash.as_ref().ok_or(Error::Reveal)?;
 		if &partial_commitment.hash()? == hash {
-			self.partial_commitment = Some(partial_commitment.clone());
+			self.partial_commitment = Some(*partial_commitment);
 			Ok(())
 		} else {
 			Err(Error::Reveal)
@@ -587,9 +586,9 @@ pub trait Hashed {
 	fn hash(&self) -> Result<Hash, Error>;
 }
 /// Define Hash for Pedersen Commitment
-impl Hashed for Commitment {
+impl Hashed for ValidatedCommitment {
 	fn hash(&self) -> Result<Hash, Error> {
-		Hash::new(blake2b(32, &[], &self.0).as_bytes().to_vec())
+		Hash::new(blake2b(32, &[], self.as_bytes()).as_bytes().to_vec())
 	}
 }
 
@@ -605,6 +604,7 @@ mod tests {
 	use super::*;
 	use mwc_wallet_util::mwc_crates::rand::rngs::SysRng;
 	use mwc_wallet_util::mwc_crates::secp::ContextFlag;
+	use mwc_wallet_util::mwc_crates::serde_json;
 
 	#[test]
 	fn revealed_round_one_rejects_a_length_valid_malformed_commitment() {
@@ -615,15 +615,20 @@ mod tests {
 		builder.create_participant(&secp, &secret).unwrap();
 		builder.round_1(&mut secp, &secret).unwrap();
 
-		let mut participant = builder.export().unwrap();
-		assert!(participant.validate_revealed_round_1(&secp).is_ok());
+		let participant = builder.export().unwrap();
+		let mut data = serde_json::to_value(&participant).unwrap();
+		let decoded: ParticipantData = serde_json::from_value(data.clone()).unwrap();
+		assert_eq!(decoded.partial_commitment, participant.partial_commitment);
+		decoded.validate_revealed_round_1(&secp).unwrap();
 
-		// The wire deserializer accepts this because it has exactly 33 bytes, but
-		// libsecp rejects it as a Pedersen commitment.
-		participant.partial_commitment = Some(Commitment::from_vec(vec![0; 33]).unwrap());
+		data["partial_commitment"] = "00".repeat(33).into();
+		assert!(serde_json::from_value::<ParticipantData>(data).is_err());
+
+		let mut incomplete = decoded;
+		incomplete.partial_commitment = None;
 		assert!(matches!(
-			participant.validate_revealed_round_1(&secp),
-			Err(Error::ParticipantCommitmentInvalid)
+			incomplete.validate_revealed_round_1(&secp),
+			Err(Error::ParticipantInvalid)
 		));
 	}
 
@@ -759,7 +764,7 @@ mod tests {
 		// Explicitly verify proof
 		let commit_a = builder_a.commit(&secp).unwrap();
 		assert!(secp
-			.verify_bullet_proof(commit_a, proof_a.clone(), None)
+			.verify_bullet_proof(commit_a.commitment(), proof_a.clone(), None)
 			.is_ok());
 		// For completeness, do same on B
 		let part_a = builder_a.export().unwrap(); // A -> all
@@ -775,7 +780,7 @@ mod tests {
 		// Explicitly verify proof
 		let commit_b = builder_b.commit(&secp).unwrap();
 		assert!(secp
-			.verify_bullet_proof(commit_b, proof_b.clone(), None)
+			.verify_bullet_proof(commit_b.commitment(), proof_b.clone(), None)
 			.is_ok());
 		// Generated proof is the same
 		assert_eq!(proof_a, proof_b);
@@ -836,6 +841,8 @@ mod tests {
 
 		// Explicitly verify proof
 		let commit = builder_a.commit(&secp).unwrap();
-		assert!(secp.verify_bullet_proof(commit, proof, None).is_ok());
+		assert!(secp
+			.verify_bullet_proof(commit.commitment(), proof, None)
+			.is_ok());
 	}
 }

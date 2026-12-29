@@ -41,7 +41,7 @@ use common::replay::{assert_defensive_self_spend_lifecycle, build_replay, Replay
 #[cfg(feature = "test-support")]
 use common::{clean_output_dir, setup};
 #[cfg(feature = "test-support")]
-use mwc_wallet_libwallet::{OutputStatus, ReplayMitigationConfig, TxLogEntryType};
+use mwc_wallet_libwallet::{OutputStatus, ReplayMitigationConfig, TxLogEntry, TxLogEntryType};
 #[cfg(feature = "test-support")]
 use mwc_wallet_util::mwc_core::consensus::DAY_HEIGHT;
 #[cfg(feature = "test-support")]
@@ -81,7 +81,7 @@ fn replay_attack_scan_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 		let mut w_lock = fixture.victim_wallet.lock();
 		let lc = w_lock.lc_provider()?;
 		let w = lc.wallet_inst()?;
-		let active_transactions: Vec<_> = w.tx_log_iter()?.collect();
+		let active_transactions: Vec<TxLogEntry> = w.tx_log_iter()?.collect();
 		let spending_uuid = active_transactions
 			.iter()
 			.find(|tx| {
@@ -94,7 +94,7 @@ fn replay_attack_scan_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 					"replay test spending transaction has no slate id".to_owned(),
 				)
 			})?;
-		let transactions_to_archive: Vec<_> = active_transactions
+		let transactions_to_archive: Vec<TxLogEntry> = active_transactions
 			.into_iter()
 			.filter(|tx| tx.tx_slate_id == Some(spending_uuid))
 			.collect();
