@@ -76,6 +76,13 @@ pub enum Error {
 	#[error("Unable to authenticate wallet seed (check password)")]
 	WalletSeedAuthentication,
 
+	/// The seed was replaced, but directory sync or verification failed.
+	#[error(
+		"The seed file was replaced. The new password may already be active. \
+		 Keep both passwords until you confirm which one opens the wallet. {0}"
+	)]
+	PasswordChangeUnconfirmed(String),
+
 	/// Enc/Decryption Error
 	#[error("Enc/Decryption error (check password?), {0}")]
 	Encryption(String),

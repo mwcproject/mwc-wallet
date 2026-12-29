@@ -371,7 +371,8 @@ Implementation: [request dispatcher](../mwc_wallet_lib/src/mwc_wallet_calls.rs),
 - Result:
   - `{}`
 - Notes:
-  - Changes wallet password.
+  - If the error says the seed file was replaced, the new password may already be active.
+    Keep both passwords until you confirm which one opens the wallet.
 
 ### 13) `start_tor_listener`
 

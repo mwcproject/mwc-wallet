@@ -2220,10 +2220,10 @@ where
 	/// Changes a wallet's password, meaning the old seed file is decrypted with the old password,
 	/// and a new seed file is created with the same mnemonic and encrypted with the new password.
 	///
-	/// This function temporarily backs up the old seed file until a test-decryption of the new
-	/// file is confirmed to contain the same seed as the original seed file, at which point the
-	/// backup is deleted. If this operation fails for an unknown reason, the backup file will still
-	/// exist in the wallet's data directory encrypted with the old password.
+	/// The default provider verifies a temporary seed file before atomically replacing the
+	/// original. It keeps no backup. If directory synchronization or verification after
+	/// replacement fails, [`Error::PasswordChangeUnconfirmed`] means the new password may
+	/// already be active. Keep both passwords until you confirm which one opens the wallet.
 	///
 	/// # Arguments
 	///

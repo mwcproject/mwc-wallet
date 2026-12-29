@@ -26,8 +26,8 @@ use mwc_wallet_util::mwc_crates::serde_json;
 
 const KERNEL_NOT_FOUND_ERROR: &str = "API NotFound: kernel value for requested excess";
 
-/// Return true only for the node's precise legacy "requested kernel is absent"
-/// response. Other protocol, transport and internal errors must remain errors.
+/// Recognize only the exact current and legacy responses for a missing kernel.
+/// Other protocol, transport and internal errors must remain errors.
 pub fn is_kernel_not_found_error(error: &json_rpc::Error, params: &serde_json::Value) -> bool {
 	let json_rpc::Error::GenericError(message) = error else {
 		return false;
@@ -35,7 +35,9 @@ pub fn is_kernel_not_found_error(error: &json_rpc::Error, params: &serde_json::V
 	let Ok(message) = serde_json::from_str::<String>(message) else {
 		return false;
 	};
-	if message == KERNEL_NOT_FOUND_ERROR {
+	if message == KERNEL_NOT_FOUND_ERROR
+		|| message.strip_prefix("get_kernel: ") == Some(KERNEL_NOT_FOUND_ERROR)
+	{
 		return true;
 	}
 

@@ -55,6 +55,16 @@ fn check_wallet_data_dir(wallet_data_dir: Option<&str>) -> Result<(), Error> {
 	Ok(())
 }
 
+fn password_change_error(error: crate::Error) -> Error {
+	match error {
+		crate::Error::PasswordChangeUnconfirmed(_) => {
+			// Include the warning in the serialized error payload for RPC clients.
+			Error::PasswordChangeUnconfirmed(error.to_string())
+		}
+		_ => Error::Lifecycle(format!("Password unchanged. {error}")),
+	}
+}
+
 pub struct DefaultLCProvider<'a, C, K>
 where
 	C: NodeClient + 'a,
@@ -582,8 +592,6 @@ where
 		let data_dir_name = data_dir_name.to_str().ok_or(Error::GenericError(
 			"Unable convert data_dir_name into string".into(),
 		))?;
-		// get seed for later check
-
 		let orig_wallet_seed = WalletSeed::from_file(&data_dir_name, old).map_err(|e| {
 			Error::Lifecycle(format!(
 				"Error opening wallet seed file {}, {}",
@@ -595,15 +603,8 @@ where
 			.to_mnemonic()
 			.map_err(|e| Error::Lifecycle(format!("Error recovering mnemonic, {}", e)))?;
 
-		// The new seed file is checked and then renamed over the old one, so
-		// the active seed file is never missing and a failure leaves the old
-		// file in place.
-		WalletSeed::rewrite_seed_file(data_dir_name, &orig_wallet_seed, new).map_err(|e| {
-			Error::Lifecycle(format!(
-				"Unable to write the replacement seed file {} during password change, {}",
-				data_dir_name, e
-			))
-		})?;
+		WalletSeed::rewrite_seed_file(data_dir_name, &orig_wallet_seed, new)
+			.map_err(password_change_error)?;
 		info!("Password change confirmed");
 
 		Ok(())
@@ -667,6 +668,23 @@ mod test {
 		// directory before the node client is ever used.
 		let (tx, _rx) = channel();
 		DefaultLCProvider::new(0, LocalWalletClient::new("test", tx))
+	}
+
+	#[test]
+	fn password_change_preserves_replacement_status_for_rpc_clients() {
+		let before = password_change_error(crate::Error::IO("write failed".into()));
+		assert!(matches!(before, Error::Lifecycle(_)));
+		assert!(before.to_string().contains("Password unchanged"));
+
+		let after = password_change_error(crate::Error::PasswordChangeUnconfirmed(
+			"directory sync failed".into(),
+		));
+		let wire = mwc_wallet_util::mwc_crates::serde_json::to_value(&after).unwrap();
+		let message = wire["PasswordChangeUnconfirmed"].as_str().unwrap();
+		assert_eq!(message, after.to_string());
+		assert!(message.contains("new password may already be active"));
+		assert!(message.contains("Keep both passwords"));
+		assert!(message.contains("directory sync failed"));
 	}
 
 	#[test]

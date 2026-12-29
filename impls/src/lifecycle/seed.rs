@@ -13,11 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use mwc_wallet_util::file::{FileReplacementError, replace_owner_only_file_with_status};
 use mwc_wallet_util::mwc_crates::ring;
 use mwc_wallet_util::mwc_crates::serde::{self, Deserialize, Serialize};
 use mwc_wallet_util::mwc_crates::serde_json;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{MAIN_SEPARATOR, Path};
 
 use mwc_wallet_util::mwc_crates::argon2::{Algorithm, Argon2, Block, Params, Version};
@@ -34,7 +35,6 @@ use mwc_wallet_util::mwc_crates::log::{debug, error, warn};
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_keychain::{Keychain, mnemonic};
 use mwc_wallet_util::mwc_util::{self, ToHex};
-use std::io::ErrorKind;
 use std::num::NonZeroU32;
 
 pub const SEED_FILE: &str = "wallet.seed";
@@ -460,9 +460,8 @@ impl WalletSeed {
 		Ok(wallet_seed)
 	}
 
-	/// Re-encrypts the seed file of `data_file_dir` with `password`. The new
-	/// file is checked before it atomically replaces the old one, so a failure
-	/// leaves the old file in place.
+	/// Check the staged seed before replacing the active file. Once the rename
+	/// succeeds, any sync or reload failure returns [`Error::PasswordChangeUnconfirmed`].
 	pub fn rewrite_seed_file(
 		data_file_dir: &str,
 		seed: &WalletSeed,
@@ -471,15 +470,43 @@ impl WalletSeed {
 		WalletSeed::validate_mnemonic_length(seed.0.len())?;
 		let seed_file_path = Path::new(data_file_dir).join(SEED_FILE);
 		let enc_seed = EncryptedWalletSeed::from_seed(seed, password.clone())?;
-		if enc_seed.decrypt(&password)? != *seed {
-			return Err(Error::Encryption(
-				"New seed encryption did not round trip".to_owned(),
-			));
-		}
-		replace_seed_file(&seed_file_path, &enc_seed)?;
-		if WalletSeed::from_file(data_file_dir, password)? != *seed {
-			return Err(Error::Encryption(
-				"New seed file does not match the seed".to_owned(),
+		let json = serialize_seed_file(&enc_seed)?;
+		replace_owner_only_file_with_status(&seed_file_path, |file| {
+			file.write_all(json.as_bytes())?;
+			file.rewind()?;
+			let staged: EncryptedWalletSeed = serde_json::from_reader(io::BufReader::new(file))?;
+			if staged.decrypt(&password).map_err(io::Error::other)? != *seed {
+				return Err(io::Error::new(
+					ErrorKind::InvalidData,
+					"Staged seed file does not match the original seed",
+				));
+			}
+			Ok(())
+		})
+		.map_err(|error| match error {
+			FileReplacementError::BeforeRename(e) => Error::IO(format!(
+				"Unable to replace seed file {}, {e}",
+				seed_file_path.display()
+			)),
+			FileReplacementError::AfterRename(e) => Error::PasswordChangeUnconfirmed(format!(
+				"Unable to synchronize wallet directory {data_file_dir}, {e}"
+			)),
+		})?;
+
+		Self::verify_replaced_seed(data_file_dir, seed, password)
+	}
+
+	fn verify_replaced_seed(
+		data_file_dir: &str,
+		seed: &WalletSeed,
+		password: mwc_util::ZeroingString,
+	) -> Result<(), Error> {
+		let loaded = Self::from_file(data_file_dir, password).map_err(|e| {
+			Error::PasswordChangeUnconfirmed(format!("Unable to reload the new seed file, {e}"))
+		})?;
+		if loaded != *seed {
+			return Err(Error::PasswordChangeUnconfirmed(
+				"The new seed file does not match the original seed.".to_owned(),
 			));
 		}
 		Ok(())
@@ -1078,11 +1105,54 @@ mod tests {
 
 		// A directory the replacement cannot be created in makes the write fail.
 		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o500)).unwrap();
-		let result = WalletSeed::rewrite_seed_file(data_file_dir, &seed, ZeroingString::from("new"));
+		let result = WalletSeed::rewrite_seed_file(data_file_dir, &seed, "new".into());
 		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-		assert!(result.is_err());
+		assert!(matches!(result, Err(Error::IO(_))));
 		assert_eq!(fs::read(&seed_file).unwrap(), before);
 		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("old")).unwrap() == seed);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn rewrite_reports_directory_sync_failure_after_rename() {
+		use std::os::unix::fs::PermissionsExt;
+		let (temp_dir, seed) = new_seed_dir("old");
+		let wallet_dir = temp_dir.path().join("wallet");
+		let data_dir = wallet_dir.to_str().unwrap();
+
+		// Write and search allow renaming the file. The subsequent open of
+		// the directory for synchronization requires read permission.
+		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o300)).unwrap();
+		let result = WalletSeed::rewrite_seed_file(data_dir, &seed, "new".into());
+		fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+		let error = result.unwrap_err();
+		assert!(matches!(error, Error::PasswordChangeUnconfirmed(_)));
+		assert!(error.to_string().contains("Keep both passwords"));
+		assert!(WalletSeed::from_file(data_dir, "new".into()).unwrap() == seed);
+		assert!(matches!(
+			WalletSeed::from_file(data_dir, "old".into()),
+			Err(Error::WalletSeedAuthentication)
+		));
+		assert_eq!(fs::read_dir(wallet_dir).unwrap().count(), 1);
+	}
+
+	#[test]
+	fn rewrite_reports_unconfirmed_on_reload_error_or_seed_mismatch() {
+		let (temp_dir, seed) = new_seed_dir("new");
+		let wallet_dir = temp_dir.path().join("wallet");
+		let data_dir = wallet_dir.to_str().unwrap();
+		let different_seed = WalletSeed::from_bytes(&[1; 16]);
+		assert!(matches!(
+			WalletSeed::verify_replaced_seed(data_dir, &different_seed, "new".into()),
+			Err(Error::PasswordChangeUnconfirmed(_))
+		));
+
+		fs::remove_file(wallet_dir.join(SEED_FILE)).unwrap();
+		assert!(matches!(
+			WalletSeed::verify_replaced_seed(data_dir, &seed, "new".into()),
+			Err(Error::PasswordChangeUnconfirmed(_))
+		));
 	}
 }

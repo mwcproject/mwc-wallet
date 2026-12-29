@@ -1864,6 +1864,27 @@ mod tests {
 	}
 
 	#[test]
+	fn get_kernel_returns_none_for_method_prefixed_not_found() {
+		use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+
+		mwc_util::init_global_runtime().unwrap();
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let excess = secp.commit_value(1).unwrap().try_into().unwrap();
+		let (url, server) = serve_single_rpc_response(
+			"get_kernel",
+			json!({
+				"jsonrpc": "2.0", "id": 1,
+				"result": {"Err": "get_kernel: API NotFound: kernel value for requested excess"}
+			}),
+		);
+		let client = HTTPNodeClient::new(0, vec![url], None).unwrap();
+		let result = client.get_kernel(&excess, Some(10), Some(20));
+		server.join().unwrap();
+		assert!(result.unwrap().is_none());
+	}
+
+	#[test]
 	fn kernel_not_found_classification_does_not_hide_protocol_errors() {
 		let params = serde_json::json!(["kernel-excess", 10, 20]);
 		let method_error = |message: &str| {
@@ -1892,6 +1913,16 @@ mod tests {
 		));
 		assert!(!is_kernel_not_found_error(
 			&method_error("API Internal error: database NotFound while reading kernel index"),
+			&params
+		));
+		assert!(!is_kernel_not_found_error(
+			&method_error(&format!("get_block: {KERNEL_NOT_FOUND_ERROR}")),
+			&params
+		));
+		assert!(!is_kernel_not_found_error(
+			&method_error(&format!(
+				"get_kernel: {KERNEL_NOT_FOUND_ERROR}: index error"
+			)),
 			&params
 		));
 		assert!(!is_kernel_not_found_error(

@@ -42,6 +42,17 @@ pub fn remove_dir_all_and_sync_parent<P: AsRef<Path>>(path: P) -> io::Result<()>
 	sync_parent_dir(path)
 }
 
+/// A failed replacement, classified by whether the new file was installed.
+#[derive(Debug, thiserror::Error)]
+pub enum FileReplacementError {
+	/// Creating, writing, syncing or renaming the temporary file failed.
+	#[error("File replacement failed before installation, {0}")]
+	BeforeRename(#[source] io::Error),
+	/// The new file is installed, but syncing the containing directory failed.
+	#[error("File replaced but directory synchronization failed, {0}")]
+	AfterRename(#[source] io::Error),
+}
+
 /// Atomically replace a file by streaming complete contents into an owner-only
 /// temporary file in the destination directory.
 ///
@@ -50,32 +61,69 @@ pub fn remove_dir_all_and_sync_parent<P: AsRef<Path>>(path: P) -> io::Result<()>
 /// `write` is called, and the containing directory is synchronized after the
 /// rename. Platform-specific ACLs are not inspected or modified.
 ///
-/// If creating, writing, synchronizing, or renaming the temporary file fails,
-/// the temporary file is removed on drop and the original destination remains
-/// intact. A parent-directory synchronization failure is reported after the
-/// replacement has already been installed.
+/// If preparation or rename fails, the original destination remains intact.
+/// Errors include any failure to remove the temporary file. A parent-directory
+/// synchronization failure is reported after the replacement has been installed.
 pub fn replace_owner_only_file_with<P, F>(path: P, write: F) -> io::Result<()>
 where
 	P: AsRef<Path>,
 	F: FnOnce(&mut fs::File) -> io::Result<()>,
 {
-	let path = path.as_ref();
+	replace_owner_only_file_with_status(path.as_ref(), write).map_err(|error| match error {
+		FileReplacementError::BeforeRename(e) | FileReplacementError::AfterRename(e) => e,
+	})
+}
+
+/// Like [`replace_owner_only_file_with`], preserving whether the rename succeeded.
+pub fn replace_owner_only_file_with_status(
+	path: &Path,
+	write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<(), FileReplacementError> {
+	write_and_rename(path, write).map_err(FileReplacementError::BeforeRename)?;
+	sync_parent_dir(path).map_err(FileReplacementError::AfterRename)
+}
+
+fn write_and_rename(
+	path: &Path,
+	write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
 	let mut replacement = mwc_crates::tempfile::Builder::new()
 		.prefix(".mwc-owner-only-")
 		.tempfile_in(normalized_parent(path))?;
 
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		replacement
-			.as_file()
-			.set_permissions(fs::Permissions::from_mode(0o600))?;
+	let prepare = |file: &mut fs::File| {
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			file.set_permissions(fs::Permissions::from_mode(0o600))?;
+		}
+		write(file)?;
+		file.sync_all()
+	};
+	if let Err(error) = prepare(replacement.as_file_mut()) {
+		return Err(cleanup_replacement(replacement, error));
 	}
+	replacement
+		.persist(path)
+		.map_err(|e| cleanup_replacement(e.file, e.error))?;
+	Ok(())
+}
 
-	write(replacement.as_file_mut())?;
-	replacement.as_file().sync_all()?;
-	replacement.persist(path).map_err(|e| e.error)?;
-	sync_parent_dir(path)
+fn cleanup_replacement(
+	replacement: mwc_crates::tempfile::NamedTempFile,
+	primary: io::Error,
+) -> io::Error {
+	let path = replacement.path().to_owned();
+	match replacement.close() {
+		Ok(()) => primary,
+		Err(cleanup) => io::Error::new(
+			primary.kind(),
+			format!(
+				"{primary}. Unable to remove temporary file {}: {cleanup}",
+				path.display()
+			),
+		),
+	}
 }
 
 #[cfg(unix)]
@@ -142,6 +190,18 @@ mod tests {
 				0o600
 			);
 		}
+	}
+
+	#[test]
+	fn failed_rename_preserves_destination_and_removes_temporary_file() {
+		let directory = mwc_crates::tempfile::tempdir().unwrap();
+		let path = directory.path().join("existing-directory");
+		fs::create_dir(&path).unwrap();
+
+		let result = replace_owner_only_file_with_status(&path, |file| file.write_all(b"new"));
+		assert!(matches!(result, Err(FileReplacementError::BeforeRename(_))));
+		assert!(path.is_dir());
+		assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 	}
 
 	#[test]

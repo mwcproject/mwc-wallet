@@ -483,7 +483,7 @@ fn process_request(input: String) -> Result<Value, String> {
 				new_password.into(),
 				config.wallet.wallet_data_dir.as_deref(),
 			)
-			.map_err(|e| format!("Unable to change a password, {}", e))?;
+			.map_err(|e| e.to_string())?;
 			json!({})
 		}
 		"start_tor_listener" => {

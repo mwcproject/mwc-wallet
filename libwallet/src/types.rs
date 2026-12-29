@@ -167,7 +167,8 @@ where
 		wallet_data_dir: Option<&str>,
 	) -> Result<(), Error>;
 
-	/// changes password
+	/// Change the wallet password. If the seed file was replaced but the change
+	/// could not be confirmed, return [`Error::PasswordChangeUnconfirmed`].
 	fn change_password(
 		&self,
 		name: Option<&str>,

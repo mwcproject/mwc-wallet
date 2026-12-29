@@ -447,6 +447,11 @@ pub enum Error {
 	/// Interrupted by request
 	#[error("Interrupted by request")]
 	Interrupted,
+
+	/// The seed file was replaced but the password change could not be confirmed.
+	/// The message includes recovery guidance for clients that serialize this error.
+	#[error("{0}")]
+	PasswordChangeUnconfirmed(String),
 }
 
 impl From<io::Error> for Error {
