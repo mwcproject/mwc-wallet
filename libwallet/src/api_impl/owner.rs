@@ -28,6 +28,7 @@ use mwc_wallet_util::mwc_util;
 use mwc_wallet_util::mwc_crates::secp::EcdsaSignature;
 use mwc_wallet_util::mwc_crates::secp::Message;
 use mwc_wallet_util::mwc_crates::secp::key::PublicKey;
+use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
 use mwc_wallet_util::mwc_keychain::{BlindingFactor, Identifier, Keychain, SwitchCommitmentType};
@@ -39,7 +40,7 @@ use crate::slatepack::validate_slatepack_size;
 use crate::status::{scan_progress_callback, send_status, StatusCallback, StatusMessage};
 use crate::types::{
 	AcctPathMapping, Context, NodeClient, StoredTxLocator, TxLogEntry, TxSession, WalletBackend,
-	WalletInfo, WalletOutputBatch, FLAG_NEW_WALLET, U64_DATA_IDX_ADDRESS_INDEX,
+	WalletInfo, WalletOutputBatch, FLAG_NEW_WALLET, U64_DATA_IDX_ADDRESS_INDEX, stored_commitment,
 };
 use crate::Error;
 use crate::SlateVersion;
@@ -420,50 +421,26 @@ where
 	TxProof::get_stored_tx_proof(w.get_data_file_dir(), &uuid.to_string())
 }
 
-/// Translate application exclusions to a selection restriction under the wallet lock.
-/// Do not filter on maturity: a later selection may observe a newer chain tip.
-fn permitted_send_outputs<'a, T: ?Sized, C, K>(
-	w: &mut T,
-	secp: &Secp256k1,
-	mask: Option<&SecretKey>,
-	parent: &Identifier,
+/// Decode caller restrictions once. Coin selection compares commitment bytes
+/// and checks the curve points of the selected inputs separately.
+fn build_output_filter(
 	allowed: &Option<HashSet<String>>,
 	excluded: &HashSet<String>,
-) -> Result<Option<HashSet<ValidatedCommitment>>, Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
-	// Validate restrictions before selecting inputs, regardless of hex case.
-	let normalize = |set: &HashSet<String>| -> Result<HashSet<ValidatedCommitment>, Error> {
+) -> Result<Option<Box<selection::OutputFilter<'static>>>, Error> {
+	if allowed.is_none() && excluded.is_empty() {
+		return Ok(None);
+	}
+	let parse_ids = |set: &HashSet<String>| {
 		set.iter()
-			.map(|s| ValidatedCommitment::from_hex(secp, s))
-			.collect()
+			.map(|s| stored_commitment::parse(s))
+			.collect::<Result<HashSet<Commitment>, String>>()
+			.map_err(|_| Error::HexError("Unable to decode commitment HEX".to_owned()))
 	};
-	let excluded = normalize(excluded)?;
-	let allowed = allowed.as_ref().map(normalize).transpose()?;
-	if excluded.is_empty() {
-		return Ok(allowed);
-	}
-	let keychain = w.keychain(secp, mask)?;
-	let mut permitted = HashSet::new();
-	for out in w.iter()? {
-		if out.root_key_id != *parent {
-			continue;
-		}
-		let commit = out.commitment(secp, &keychain)?;
-		if !excluded.contains(&commit)
-			&& allowed
-				.as_ref()
-				.map(|a| a.contains(&commit))
-				.unwrap_or(true)
-		{
-			permitted.insert(commit);
-		}
-	}
-	// Some(empty) means no inputs are permitted, not unrestricted selection.
-	Ok(Some(permitted))
+	let excluded = parse_ids(excluded)?;
+	let allowed = allowed.as_ref().map(parse_ids).transpose()?;
+	Ok(Some(Box::new(move |commit: &Commitment| {
+		!excluded.contains(commit) && allowed.as_ref().is_none_or(|ids| ids.contains(commit))
+	})))
 }
 
 /// Initiate tx as sender
@@ -498,14 +475,7 @@ where
 	};
 
 	let mut args = args.clone();
-	let permitted_outputs = permitted_send_outputs(
-		w,
-		secp,
-		keychain_mask,
-		&parent_key_id,
-		&args.outputs,
-		&args.excluded_outputs,
-	)?;
+	let output_filter = build_output_filter(&args.outputs, &args.excluded_outputs)?;
 	if args.use_max_amount {
 		let height = w.w2n_client().get_chain_tip()?.0;
 		let coins = selection::select_coins(
@@ -516,7 +486,7 @@ where
 			args.max_outputs,
 			true,
 			&parent_key_id,
-			&permitted_outputs,
+			output_filter.as_deref(),
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
 			0,
@@ -561,7 +531,7 @@ where
 			args.num_change_outputs,
 			args.selection_strategy_is_use_all,
 			&parent_key_id,
-			&permitted_outputs,
+			output_filter.as_deref(),
 			routputs,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
@@ -569,6 +539,10 @@ where
 		slate.amount = total;
 		slate.fee = fee;
 		return Ok(slate);
+	}
+
+	if w.is_slate_id_used(&slate.id)? {
+		return Err(Error::TransactionAlreadyReceived(slate.id.to_string()));
 	}
 
 	// Updating height because it is lookup height for the kernel
@@ -593,7 +567,7 @@ where
 			&mut slate,
 			h,
 			&args,
-			&permitted_outputs,
+			output_filter.as_deref(),
 			sanitized_message,
 			&parent_key_id,
 			#[cfg(feature = "test-support")]
@@ -618,7 +592,7 @@ where
 			true,
 			#[cfg(feature = "test-support")]
 			use_test_rng,
-			&permitted_outputs,
+			output_filter.as_deref(),
 			routputs,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
@@ -761,6 +735,9 @@ where
 			// Note, this transaction will be overwritten with more details at lock_tx_content.
 			// This record for cancellation
 
+			if batch.is_slate_id_used(&slate.id)? {
+				return Err(Error::TransactionAlreadyReceived(slate.id.to_string()));
+			}
 			let log_id = batch.next_tx_log_id(&parent_key_id)?;
 			t.id = log_id;
 			batch.save_tx_log_entry(t, &parent_key_id)?;
@@ -909,16 +886,6 @@ where
 	Ok((slate, context))
 }
 
-fn private_context_if_present(
-	context: Result<Context, Error>,
-) -> Result<Option<Context>, Error> {
-	match context {
-		Ok(context) => Ok(Some(context)),
-		Err(Error::PrivateContextNotFound(_)) => Ok(None),
-		Err(error) => Err(error),
-	}
-}
-
 fn map_tx_context_load_error(slate_id: &Uuid, error: Error) -> Error {
 	match error {
 		Error::PrivateContextNotFound(_) => {
@@ -968,82 +935,6 @@ fn context_from_tx_session(
 	Ok(context.clone())
 }
 
-/// An empty session is the normal external-invoice case. A populated session
-/// represents the issuer side of a self-invoice and must be bound to participant
-/// zero and this exact Slate before it is used to validate the invoice.
-fn invoice_initial_context_from_session(
-	tx_session: &TxSession,
-	slate_id: &Uuid,
-) -> Result<Option<Context>, Error> {
-	if tx_session.get_context_participant().is_none() {
-		Ok(None)
-	} else {
-		context_from_tx_session(tx_session, slate_id, 0).map(Some)
-	}
-}
-
-/// Bind the transaction elements of a locally issued invoice to the output
-/// identifiers retained in its private issuer context. A normal invoice starts
-/// with no inputs and exactly the issuer outputs. Compact transport may omit
-/// those outputs, in which case `process_invoice_tx` reconstructs them from the
-/// same context before signing.
-fn validate_local_invoice_initial_transaction<'a, T: ?Sized, C, K>(
-	w: &T,
-	secp: &Secp256k1,
-	keychain_mask: Option<&SecretKey>,
-	slate: &Slate,
-	context: &Context,
-) -> Result<(), Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
-	let tx = slate.tx_or_err()?;
-	if !tx.body.inputs.is_empty() {
-		return Err(Error::SlateValidation(
-			"locally issued initial invoice contains unexpected inputs".to_owned(),
-		));
-	}
-
-	let context_outputs = context.get_outputs();
-	if context_outputs.is_empty() {
-		return Err(Error::SlateValidation(
-			"local invoice issuer context contains no outputs".to_owned(),
-		));
-	}
-	let mut expected_output_commits = Vec::with_capacity(context_outputs.len());
-	for (id, _, amount) in context_outputs {
-		expected_output_commits.push(w.calc_commit(secp, keychain_mask, *amount, id)?);
-	}
-
-	// Compact slatepack transport is allowed to omit all transaction elements.
-	// Any supplied output, however, must still be the one created by the issuer.
-	if slate.compact_slate && tx.outputs().is_empty() {
-		return Ok(());
-	}
-	if tx
-		.outputs()
-		.iter()
-		.any(|output| output.features() != OutputFeatures::Plain)
-	{
-		return Err(Error::SlateValidation(
-			"locally issued initial invoice altered issuer output features".to_owned(),
-		));
-	}
-
-	let mut actual_output_commits: Vec<&ValidatedCommitment> = tx.outputs_committed().collect();
-	actual_output_commits.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-	expected_output_commits.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-	if !actual_output_commits.into_iter().eq(&expected_output_commits) {
-		return Err(Error::SlateValidation(
-			"locally issued initial invoice altered issuer outputs".to_owned(),
-		));
-	}
-
-	Ok(())
-}
-
 /// Reject unsupported invoice options before refreshing or changing wallet state.
 pub fn validate_invoice_tx_args(args: &InitTxArgs) -> Result<(), Error> {
 	if args.estimate_only == Some(true) {
@@ -1084,6 +975,22 @@ where
 {
 	validate_invoice_tx_args(args)?;
 
+	// Paying an invoice requires a fresh UUID. Issuing it in this wallet
+	// already reserved the UUID, even if the issuer used another account.
+	let history = tx::check_slate_id_reservation(&*w, &slate.id)?;
+	if history.iter().any(TxLogEntry::is_cancelled) {
+		return Err(Error::TransactionWasCancelled(slate.id.to_string()));
+	}
+	if !history.is_empty() {
+		return Err(Error::TransactionAlreadyReceived(slate.id.to_string()));
+	}
+	// A staged issuer session has no database record yet.
+	if tx_session.as_ref().is_some_and(|tx| !tx.is_empty()) {
+		return Err(Error::SlateValidation(
+			"Invoice payment requires an empty transaction session".to_owned(),
+		));
+	}
+
 	let mut ret_slate = slate.clone();
 	// The initial invoice slate is counterparty-controlled. Require the
 	// two-party initial set this wallet implements before any key allocation
@@ -1110,18 +1017,6 @@ where
 		}
 		None => w.parent_key_id(),
 	};
-	// Check the entire wallet history. retrieve_txs skips archived matches
-	// when any active entry has this UUID, so an active receive could hide an
-	// earlier invoice payment or cancellation from this replay check.
-	let txs = w.tx_log_iter()?.chain(w.tx_log_archive_iter()?);
-	for t in txs.filter(|t| t.tx_slate_id == Some(ret_slate.id)) {
-		if t.tx_type == TxLogEntryType::TxSent {
-			return Err(Error::TransactionAlreadyReceived(ret_slate.id.to_string()));
-		}
-		if t.tx_type == TxLogEntryType::TxSentCancelled {
-			return Err(Error::TransactionWasCancelled(ret_slate.id.to_string()));
-		}
-	}
 
 	let message = match &args.message {
 		Some(m) => {
@@ -1132,40 +1027,10 @@ where
 		None => None,
 	};
 
-	// update slate current height
 	let (height, _, _) = w.w2n_client().get_chain_tip()?;
 	ret_slate.height = height;
 
-	// Authenticate locally issued invoices against their issuer context. A
-	// missing participant-0 context means no local issuer state is available;
-	// every other load failure must be reported instead of mistaken for absence.
-	let initial_context = match tx_session {
-		Some(tx) => invoice_initial_context_from_session(tx, &ret_slate.id)?,
-		None => private_context_if_present(w.get_private_context(
-			secp,
-			keychain_mask,
-			slate.id.as_bytes(),
-			0,
-		))?,
-	};
-	if let Some(context) = initial_context.as_ref() {
-		// For a self-invoice, verify that we issued it before the payer
-		// selects coins. Then check the issuer's keys and original outputs.
-		context.validate_invoice_issuer(ret_slate.id)?;
-		ret_slate.validate_invoice_initial_context(secp, context)?;
-		validate_local_invoice_initial_transaction(&*w, secp, keychain_mask, &ret_slate, context)?;
-	}
-	let compact_invoice_output_remains_omitted =
-		compact_invoice_output_omitted && initial_context.is_none();
-
-	let permitted_outputs = permitted_send_outputs(
-		w,
-		secp,
-		keychain_mask,
-		&parent_key_id,
-		&args.outputs,
-		&args.excluded_outputs,
-	)?;
+	let output_filter = build_output_filter(&args.outputs, &args.excluded_outputs)?;
 	let mut context = tx::add_inputs_to_slate_round_1(
 		&mut *w,
 		secp,
@@ -1183,21 +1048,15 @@ where
 		false,
 		#[cfg(feature = "test-support")]
 		use_test_rng,
-		&permitted_outputs,
+		output_filter.as_deref(),
 		1,
 		args.exclude_change_outputs.unwrap_or(false),
 		args.minimum_confirmations_change_outputs,
 		false,
 	)?;
 
-	let mut validation_slate = None;
 	if slate.compact_slate {
 		let keychain = w.keychain(secp, keychain_mask)?;
-
-		// Apply the payer's complete contribution, including for self-invoices.
-		// Finalization loads the separate participant-0 issuer context and adds
-		// only that context's contribution. Keep its keys and outputs separate
-		// so locking the payer cannot reassign the issuer output to payer change.
 		ret_slate.adjust_offset(secp, &keychain, &context)?;
 
 		// needs to be stored as we're removing sig data for return trip. this needs to be present
@@ -1216,28 +1075,6 @@ where
 			#[cfg(feature = "test-support")]
 			use_test_rng,
 		)?;
-
-		if let Some(issuer_context) = initial_context.as_ref() {
-			// A local issuer's real output balances only after its offset has
-			// been applied. Validate that completed transaction in a clone; the
-			// response must retain only the payer offset so finalization adds
-			// the issuer contribution exactly once.
-			let mut complete_slate = ret_slate.clone();
-			complete_slate.adjust_offset(secp, &keychain, issuer_context)?;
-			selection::repopulate_tx(
-				&mut *w,
-				secp,
-				keychain_mask,
-				tx_session,
-				&mut complete_slate,
-				issuer_context,
-				false,
-				None,
-				#[cfg(feature = "test-support")]
-				use_test_rng,
-			)?;
-			validation_slate = Some(complete_slate);
-		}
 	}
 
 	// The invoice body is counterparty-controlled. After compact-slate offset
@@ -1249,23 +1086,20 @@ where
 	tx::validate_invoice_slate(
 		w.get_context_id(),
 		secp,
-		validation_slate.as_ref().unwrap_or(&ret_slate),
+		&ret_slate,
 		1,
-		compact_invoice_output_remains_omitted,
+		compact_invoice_output_omitted,
 		&context,
 	)?;
 	if refresh_from_node {
 		crate::transaction_preflight::check_slate(
 			w.get_context_id(),
 			w.w2n_client(),
-			validation_slate.as_ref().unwrap_or(&ret_slate),
+			&ret_slate,
 			secp,
-			!compact_invoice_output_remains_omitted,
+			!compact_invoice_output_omitted,
 		)?;
 	}
-	// The validation clone changes only the deferred issuer offset and restores
-	// its output. The participant keys, nonces and kernel message signed here
-	// are the same ones whose balance and rangeproofs were checked above.
 	ret_slate.fill_round_2(
 		w.get_context_id(),
 		secp,
@@ -1292,35 +1126,34 @@ where
 			ret_slate.id,
 			selected_inputs
 				.iter()
-				.map(|(_id, _mmr, commit, _amount)| commit),
+				.map(|(_id, _mmr, commit, _amount)| commit.as_ref()),
 		)?,
 	}
 
 	// Save the aggsig context for when the finalized transaction returns.
 	match tx_session {
 		Some(tx) => {
-			// Unlike an ordinary send, invoice payment historically deferred its
-			// TxLogEntry until tx_lock_outputs. Bind the ephemeral context to the
-			// invoice UUID now so a different response slate cannot consume it.
-			if tx.get_tx_log_entry().is_none() {
-				let mut log_entry =
-					TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxSent, 0);
-				log_entry.tx_slate_id = Some(ret_slate.id);
-				log_entry.fee = Some(context.fee);
-				log_entry.ttl_cutoff_height = ret_slate.ttl_cutoff_height;
-				if log_entry.ttl_cutoff_height == Some(0) {
-					log_entry.ttl_cutoff_height = None;
-				}
-				log_entry.address = args.address.clone();
-				log_entry.kernel_lookup_min_height = Some(ret_slate.height);
-				log_entry.amount_debited = ret_slate.amount;
-				log_entry.update_messages(&ret_slate.participant_messages());
-				tx.set_tx_log_entry(log_entry);
+			// Bind the staged payer context to this invoice UUID before locking.
+			let mut log_entry =
+				TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxSent, 0);
+			log_entry.tx_slate_id = Some(ret_slate.id);
+			log_entry.fee = Some(context.fee);
+			log_entry.ttl_cutoff_height = ret_slate.ttl_cutoff_height;
+			if log_entry.ttl_cutoff_height == Some(0) {
+				log_entry.ttl_cutoff_height = None;
 			}
+			log_entry.address = args.address.clone();
+			log_entry.kernel_lookup_min_height = Some(ret_slate.height);
+			log_entry.amount_debited = ret_slate.amount;
+			log_entry.update_messages(&ret_slate.participant_messages());
+			tx.set_tx_log_entry(log_entry);
 			tx.set_context_participant(context, 1);
 		}
 		None => {
 			let mut batch = w.batch(secp, keychain_mask)?;
+			if batch.is_slate_id_used(&ret_slate.id)? {
+				return Err(Error::TransactionAlreadyReceived(ret_slate.id.to_string()));
+			}
 			// Participant id 1 for mwc713 compatibility.
 			batch.save_private_context(secp, ret_slate.id.as_bytes(), 1, &context)?;
 			batch.commit()?;
@@ -1506,14 +1339,7 @@ where
 		if let Some(exclusions) = current_exclusions {
 			args.excluded_outputs.extend(exclusions.iter().cloned());
 		}
-		let permitted_outputs = permitted_send_outputs(
-			w,
-			secp,
-			keychain_mask,
-			&parent_key_id,
-			&args.outputs,
-			&args.excluded_outputs,
-		)?;
+		let output_filter = build_output_filter(&args.outputs, &args.excluded_outputs)?;
 		// Build late-lock state on a private candidate. The original durable or
 		// session context retains its retry instructions until the complete lock
 		// plan has passed every peer-controlled validation.
@@ -1547,7 +1373,7 @@ where
 			use_test_rng,
 			#[cfg(feature = "test-support")]
 			true,
-			&permitted_outputs,
+			output_filter.as_deref(),
 			1,
 			args.exclude_change_outputs.unwrap_or(false),
 			args.minimum_confirmations_change_outputs,
@@ -1784,32 +1610,7 @@ where
 	// The refresh above can perform TTL cancellation itself. The internal
 	// cancellation operation is intentionally idempotent, so both that path and
 	// an ordinary explicit cancellation report the same successful postcondition.
-	let parent_key_id = w.parent_key_id();
-	// Numeric transaction-log IDs are local to the active account, while a
-	// slate UUID identifies the whole logical transaction and can have entries
-	// under several parent keys (for example, a cross-account self-send).
-	let parent_key_scope = match (tx_id.is_some(), tx_slate_id.is_some()) {
-		(true, false) => Some(&parent_key_id),
-		(false, true) => None,
-		(false, false) => {
-			return Err(Error::TransactionCancellationError(
-				"Transaction is not defined. Please specify tx_id or tx_slate_id fields.",
-			));
-		}
-		(true, true) => {
-			return Err(Error::TransactionCancellationError(
-				"Please specify only one of tx_id or tx_slate_id fields.",
-			));
-		}
-	};
-	tx::cancel_tx(
-		&mut **w,
-		secp,
-		keychain_mask,
-		parent_key_scope,
-		tx_id,
-		tx_slate_id,
-	)
+	tx::cancel_tx(&mut **w, secp, keychain_mask, None, tx_id, tx_slate_id)
 }
 
 /// Resolve a stored transaction from an authoritative wallet transaction-log
@@ -2245,7 +2046,7 @@ where
 		// Checking if Slate is available
 		if let Some(uuid) = tx_log.tx_slate_id {
 			let uuid_str = uuid.to_string();
-			match w.get_stored_tx_by_uuid(&uuid_str, false) {
+			match w.get_stored_tx_by_uuid(&uuid_str) {
 				Ok(t) => {
 					writeln!(
 						file,
@@ -2269,7 +2070,7 @@ where
 		// Checking if Slate is available
 		if let Some(uuid) = tx_log.tx_slate_id {
 			let uuid_str = uuid.to_string();
-			match w.get_stored_tx_by_uuid(&uuid_str, true) {
+			match w.get_stored_tx_by_uuid(&uuid_str) {
 				Ok(t) => {
 					writeln!(
 						file,
@@ -3095,11 +2896,55 @@ where
 }
 
 #[cfg(test)]
-mod private_context_if_present_tests {
-	use super::{
-		context_from_tx_session, invoice_initial_context_from_session, map_tx_context_load_error,
-		private_context_if_present,
-	};
+mod build_output_filter_tests {
+	use super::{Commitment, Error, HashSet, ValidatedCommitment, build_output_filter};
+	use mwc_wallet_util::mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE;
+	use mwc_wallet_util::mwc_util::ToHex;
+
+	#[test]
+	fn compares_identifiers_without_curve_validation() {
+		let mut bytes = [0xff; PEDERSEN_COMMITMENT_SIZE];
+		bytes[0] = 8;
+		let id = Commitment(bytes);
+		assert!(ValidatedCommitment::try_from(id).is_err());
+
+		let upper = id.to_hex().to_ascii_uppercase();
+		let allowed = Some(HashSet::from([format!(" 0x{upper} ")]));
+		let excluded = HashSet::from([id.to_hex()]);
+		let filter = build_output_filter(&allowed, &HashSet::new())
+			.unwrap()
+			.unwrap();
+		assert!(filter(&id));
+		let filter = build_output_filter(&allowed, &excluded)
+			.unwrap()
+			.unwrap();
+		assert!(!filter(&id));
+	}
+
+	#[test]
+	fn rejects_malformed_identifiers_in_either_set() {
+		for invalid in [
+			"08".to_owned(),
+			format!("08{}", "zz".repeat(32)),
+			format!("02{}", "ff".repeat(32)),
+			format!("09{}", "00".repeat(32)),
+		] {
+			let ids = HashSet::from([invalid]);
+			assert!(matches!(
+				build_output_filter(&None, &ids),
+				Err(Error::HexError(_))
+			));
+			assert!(matches!(
+				build_output_filter(&Some(ids), &HashSet::new()),
+				Err(Error::HexError(_))
+			));
+		}
+	}
+}
+
+#[cfg(test)]
+mod tx_context_tests {
+	use super::{context_from_tx_session, map_tx_context_load_error};
 	use crate::types::{Context, TxLogEntry, TxSession};
 	use crate::{Error, TxLogEntryType};
 	use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
@@ -3137,22 +2982,6 @@ mod private_context_if_present_tests {
 		session.set_context_participant(context, session_participant_id);
 		session.set_tx_log_entry(entry);
 		session
-	}
-
-	#[test]
-	fn maps_only_not_found_to_absence() {
-		let missing = private_context_if_present(Err(Error::PrivateContextNotFound(
-			"missing".to_owned(),
-		)))
-			.unwrap();
-		assert!(missing.is_none());
-
-		let backend_failure =
-			private_context_if_present(Err(Error::Backend("read failed".to_owned())));
-		assert!(matches!(
-			backend_failure,
-			Err(Error::Backend(message)) if message == "read failed"
-		));
 	}
 
 	#[test]
@@ -3206,37 +3035,5 @@ mod private_context_if_present_tests {
 			context_from_tx_session(&session, &response_slate_id, 0).unwrap_err();
 		assert!(matches!(error, Error::SlateValidation(message)
 			if message.contains("does not match transaction session")));
-	}
-
-	#[test]
-	fn invoice_session_is_empty_or_bound_to_issuer_and_slate() {
-		let slate_id = Uuid::new_v4();
-		assert!(
-			invoice_initial_context_from_session(&TxSession::new(), &slate_id)
-				.unwrap()
-				.is_none()
-		);
-
-		let valid = transaction_session(slate_id, 0, 0);
-		assert_eq!(
-			invoice_initial_context_from_session(&valid, &slate_id)
-				.unwrap()
-				.unwrap()
-				.participant_id,
-			0
-		);
-
-		let wrong_participant = transaction_session(slate_id, 1, 1);
-		assert!(matches!(
-			invoice_initial_context_from_session(&wrong_participant, &slate_id),
-			Err(Error::SlateValidation(message)) if message.contains("participant mismatch")
-		));
-
-		let other_slate_id = Uuid::new_v4();
-		assert!(matches!(
-			invoice_initial_context_from_session(&valid, &other_slate_id),
-			Err(Error::SlateValidation(message))
-				if message.contains("does not match transaction session")
-		));
 	}
 }

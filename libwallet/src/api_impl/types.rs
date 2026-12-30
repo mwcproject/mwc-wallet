@@ -539,7 +539,7 @@ pub struct BlockFees {
 pub struct OutputCommitMapping {
 	/// Output Data
 	pub output: OutputData,
-	/// The commit
+	/// Validated output commitment, serialized as hex.
 	pub commit: ValidatedCommitment,
 }
 

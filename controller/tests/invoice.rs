@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Test a wallet sending to self
+//! Invoice payments between wallets and rejection of locally issued invoices.
 
 #![cfg(feature = "test-support")]
 
@@ -39,7 +39,6 @@ use common::{clean_output_dir, create_wallet_proxy, setup};
 use mwc_wallet_util::mwc_core::core::{Committed, Transaction};
 use mwc_wallet_util::Mutex;
 
-/// self send impl
 fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 	// Create a new proxy to simulate server and wallet responses
@@ -131,6 +130,17 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 				..Default::default()
 			};
 			slate = api.issue_invoice_tx(m, None, &args)?;
+			// A rejected local payment must leave the invoice usable by wallet 1.
+			let payment = InitTxArgs {
+				amount: slate.amount,
+				minimum_confirmations: 2,
+				..Default::default()
+			};
+			assert!(matches!(
+				api.process_invoice_tx(m, None, &slate, &payment),
+				Err(mwc_wallet_libwallet::Error::TransactionAlreadyReceived(id))
+					if id == slate.id.to_string()
+			));
 			Ok(())
 		},
 	)?;
@@ -423,80 +433,35 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 		},
 	)?;
 
-	// Test self-sending
+	// Changing the paying account does not make a local invoice external.
 	mwc_wallet_controller::controller::owner_single_use(
 		Some(wallet1.clone()),
 		mask1,
 		None,
 		|api, m| {
-			// Wallet 1 inititates an invoice transaction, requesting payment
-			let args = IssueInvoiceTxArgs {
-				amount: reward * 2,
-				..Default::default()
-			};
-			slate = api.issue_invoice_tx(m, None, &args)?;
-			// Wallet 1 receives the invoice transaction
+			let local = api.issue_invoice_tx(
+				m,
+				None,
+				&IssueInvoiceTxArgs {
+					amount: reward * 2,
+					dest_acct_name: Some("listener".to_owned()),
+					..Default::default()
+				},
+			)?;
 			let args = InitTxArgs {
-				src_acct_name: None,
-				amount: slate.amount,
+				src_acct_name: Some("mining".to_owned()),
+				amount: local.amount,
 				minimum_confirmations: 2,
-				max_outputs: 500,
-				num_change_outputs: 1,
-				selection_strategy_is_use_all: true,
 				..Default::default()
 			};
-
-			// A self-invoice is recognized by its saved participant-0 context.
-			// Do not let a request with the same UUID replace the issuer nonce.
-			let mut altered_nonce_invoice = slate.clone();
-			let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
-			let rogue_nonce = SecretKey::from_slice(&secp, &[23_u8; 32])?;
-			altered_nonce_invoice.participant_data[0].public_nonce =
-				PublicKey::from_secret_key(&secp, &rogue_nonce)?;
+			let mut payer = TxSession::new();
 			assert!(matches!(
-				api.process_invoice_tx(m, None, &altered_nonce_invoice, &args),
-				Err(mwc_wallet_libwallet::Error::SlateValidation(message))
-					if message.contains("issuer participant")
+				api.process_invoice_tx(m, Some(&mut payer), &local, &args),
+				Err(mwc_wallet_libwallet::Error::TransactionAlreadyReceived(id))
+					if id == local.id.to_string()
 			));
-
-			// Likewise, a different valid issuer output must not be substituted
-			// into the locally issued invoice before the payer signs it.
-			let replacement_output = *invoice_request
-				.tx_or_err()?
-				.outputs()
-				.first()
-				.expect("external invoice must contain an issuer output");
-			let mut altered_output_invoice = slate.clone();
-			*altered_output_invoice
-				.tx
-				.as_mut()
-				.and_then(|tx| tx.body.outputs.first_mut())
-				.expect("self-invoice must contain an issuer output") = replacement_output;
-			assert!(matches!(
-				api.process_invoice_tx(m, None, &altered_output_invoice, &args),
-				Err(mwc_wallet_libwallet::Error::SlateValidation(message))
-					if message.contains("altered issuer outputs")
-			));
-
-			let process_result = api.process_invoice_tx(m, None, &slate, &args)?;
-			slate = process_result.slate;
-			let tx = slate.tx_or_err()?;
-			assert!(!tx.inputs().is_empty());
-			assert!(tx.inputs_committed().all(|commit| !is_input_available(commit)));
-			api.tx_lock_outputs(m, None, &slate, None, 1)?;
-			drop(process_result.processing_guard);
-			Ok(())
-		},
-	)?;
-
-	// wallet 1 finalizes and posts
-	mwc_wallet_controller::controller::foreign_single_use(
-		wallet1.clone(),
-		mask1_i.clone(),
-		|api| {
-			// Wallet 2 receives the invoice transaction
-			let result = api.finalize_invoice_tx(None, &slate, None)?;
-			slate = result.slate;
+			assert!(payer.is_empty());
+			assert!(payer.get_input_commits().is_empty());
 			Ok(())
 		},
 	)?;
@@ -546,6 +511,31 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 			};
 			let process_result = api.process_invoice_tx(m, None, &slate, &args)?;
 			slate = process_result.slate;
+			let tx = slate.tx_or_err()?;
+			assert!(!tx.inputs().is_empty());
+			assert!(tx
+				.inputs_committed()
+				.all(|commit| !is_input_available(commit.as_ref())));
+			drop(process_result.processing_guard);
+
+			// Between processing and locking only the payer context is durable.
+			// A second request must leave the first response usable.
+			let (_, _, before_lock) =
+				api.retrieve_txs(m, false, None, Some(slate.id), None, None)?;
+			assert!(before_lock.is_empty());
+			let mut different_invoice = invoice_request.clone();
+			different_invoice.id = slate.id;
+			for request in [&orig_slate, &different_invoice] {
+				let mut session = TxSession::new();
+				for with_session in [false, true] {
+					assert!(matches!(
+						api.process_invoice_tx(m, with_session.then_some(&mut session), request, &args),
+						Err(mwc_wallet_libwallet::Error::TransactionAlreadyReceived(id))
+							if id == slate.id.to_string()
+					));
+					assert!(session.is_empty());
+				}
+			}
 			api.tx_lock_outputs(m, None, &slate, None, 1)?;
 
 			// Persistent invoice payments allocate their TxSent id while locking.
@@ -560,7 +550,7 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 			let (_, _, outputs) = api.retrieve_outputs(m, true, false, Some(sent_tx.id))?;
 			let change_outputs: Vec<&OutputCommitMapping> = outputs
 				.iter()
-				.filter(|output| sent_tx.output_commits.contains(&output.commit))
+				.filter(|output| sent_tx.output_commits.contains(output.commit.as_ref()))
 				.collect();
 			assert_eq!(change_outputs.len(), sent_tx.num_outputs);
 			assert!(!change_outputs.is_empty());
@@ -570,7 +560,6 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 
 			// Wallet 1 cancels the invoice transaction
 			api.cancel_tx(m, None, Some(slate.id))?;
-			drop(process_result.processing_guard);
 
 			// Wallet 1 attempts to repay again
 			let res = api.process_invoice_tx(m, None, &orig_slate, &args);
@@ -594,6 +583,18 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 				..Default::default()
 			};
 			slate = api.issue_invoice_tx(m, Some(&mut staged_invoice_session), &args)?;
+			// The invoice is still in memory. Reusing its session for payment
+			// must fail without destroying the issuer state used to finalize below.
+			let payment = InitTxArgs {
+				amount: slate.amount,
+				minimum_confirmations: 2,
+				..Default::default()
+			};
+			assert!(matches!(
+				api.process_invoice_tx(m, Some(&mut staged_invoice_session), &slate, &payment),
+				Err(mwc_wallet_libwallet::Error::SlateValidation(message))
+					if message.contains("empty transaction session")
+			));
 			Ok(())
 		},
 	)?;
@@ -690,8 +691,19 @@ fn invoice_tx_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Error> {
 		},
 	)?;
 
+	let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 	{
-		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		// The finalized session has dropped its issuer context. It must
+		// still reject the payer's UUID instead of treating it as a self-send.
+		wallet_inst!(wallet1, w);
+		let mut batch = w.batch(&secp, mask1)?;
+		assert!(matches!(
+			staged_invoice_session.save_tx_data_into_batch(&mut *batch, &secp, &slate.id),
+			Err(mwc_wallet_libwallet::Error::TransactionAlreadyReceived(id))
+				if id == slate.id.to_string()
+		));
+	}
+	{
 		wallet_inst!(wallet2, w);
 		staged_invoice_session.save_tx_data(&secp, &mut **w, mask2, &slate.id)?;
 	}

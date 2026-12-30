@@ -187,7 +187,7 @@ fn compact_http_invoice_saves_finalized_transaction() -> Result<(), mwc_wallet_c
 	};
 	let stored = {
 		wallet_inst!(payer_wallet, w);
-		w.get_stored_tx_by_uuid(&initial.id.to_string(), false)?
+		w.get_stored_tx_by_uuid(&initial.id.to_string())?
 	};
 	let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 	posted.validate(0, Weighting::AsTransaction, &mut secp)?;

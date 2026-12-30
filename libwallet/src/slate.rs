@@ -858,72 +858,6 @@ impl Slate {
 		Ok(())
 	}
 
-	/// Bind a locally issued invoice request to the private issuer context that
-	/// created it. This is used when the same wallet pays its own invoice: the
-	/// UUID alone is not authentication, so the public signing keys, participant
-	/// message and immutable invoice metadata must still match before the payer
-	/// selects coins or signs. The caller verifies the participant message
-	/// signature separately so this helper does not repeat that expensive work.
-	pub(crate) fn validate_invoice_initial_context(
-		&self,
-		secp: &Secp256k1,
-		context: &Context,
-	) -> Result<(), Error> {
-		self.validate_invoice_initial()?;
-		if context.participant_id != 0 {
-			return Err(Error::SlateValidation(format!(
-				"invoice issuer context participant mismatch, expected=0 actual={}",
-				context.participant_id
-			)));
-		}
-
-		if self.compact_slate != context.compact_slate {
-			return Err(Error::SlateValidation(
-				"initial invoice compact_slate flag does not match issuer context".to_owned(),
-			));
-		}
-		if self.amount != context.amount {
-			return Err(Error::SlateValidation(
-				"initial invoice amount does not match issuer context".to_owned(),
-			));
-		}
-		if self.fee != context.fee {
-			return Err(Error::SlateValidation(
-				"initial invoice fee does not match issuer context".to_owned(),
-			));
-		}
-		if self.get_kernel_features() != context.kernel_features
-			|| self.get_lock_height() != context.lock_height
-		{
-			return Err(Error::SlateValidation(
-				"initial invoice kernel policy does not match issuer context".to_owned(),
-			));
-		}
-		if self.ttl_cutoff_height != context.ttl_cutoff_height {
-			return Err(Error::SlateValidation(
-				"initial invoice TTL does not match issuer context".to_owned(),
-			));
-		}
-
-		let issuer = self.participant_data.first().ok_or_else(|| {
-			Error::SlateValidation("initial invoice is missing issuer participant 0".to_owned())
-		})?;
-		let expected_nonce = PublicKey::from_secret_key(secp, &context.sec_nonce)?;
-		let expected_blind = PublicKey::from_secret_key(secp, &context.sec_key)?;
-		if issuer.public_nonce != expected_nonce || issuer.public_blind_excess != expected_blind {
-			return Err(Error::SlateValidation(
-				"initial invoice issuer participant does not match issuer context".to_owned(),
-			));
-		}
-		if issuer.message.as_ref() != context.message.as_ref() {
-			return Err(Error::SlateValidation(
-				"initial invoice issuer message does not match issuer context".to_owned(),
-			));
-		}
-
-		Ok(())
-	}
-
 	/// Validate a send response slate against the persisted private context.
 	/// Standalone finalize flows (file, slatepack, RPC, C API) recover only the
 	/// context, so [`Slate::validate_send_response`] cannot be used: the
@@ -3066,56 +3000,6 @@ mod tests {
 		assert!(initial_invoice_slate(&secp)
 			.validate_invoice_initial()
 			.is_ok());
-	}
-
-	#[test]
-	fn validate_invoice_initial_context_accepts_original_invoice() {
-		let secp = test_secp();
-		let context = test_context(&secp, false);
-		let slate = initial_invoice_slate_from_context(&secp, &context);
-		assert!(slate
-			.validate_invoice_initial_context(&secp, &context)
-			.is_ok());
-	}
-
-	#[test]
-	fn validate_invoice_initial_context_rejects_altered_issuer_nonce() {
-		let secp = test_secp();
-		let context = test_context(&secp, false);
-		let mut slate = initial_invoice_slate_from_context(&secp, &context);
-		let rogue_nonce = SecretKey::from_slice(&secp, &[9u8; 32]).unwrap();
-		slate.participant_data[0].public_nonce =
-			PublicKey::from_secret_key(&secp, &rogue_nonce).unwrap();
-		assert!(slate
-			.validate_invoice_initial_context(&secp, &context)
-			.is_err());
-	}
-
-	#[test]
-	fn validate_invoice_initial_context_rejects_removed_issuer_message() {
-		let secp = test_secp();
-		let mut context = test_context(&secp, false);
-		context.message = Some("invoice terms".to_owned());
-		let mut slate = initial_invoice_slate_from_context(&secp, &context);
-		// Removing both fields still passes standalone message verification, so
-		// the saved context must bind the original text as well.
-		slate.participant_data[0].message = None;
-		slate.participant_data[0].message_sig = None;
-		assert!(slate.verify_messages(&secp).is_ok());
-		assert!(slate
-			.validate_invoice_initial_context(&secp, &context)
-			.is_err());
-	}
-
-	#[test]
-	fn validate_invoice_initial_context_rejects_altered_metadata() {
-		let secp = test_secp();
-		let context = test_context(&secp, false);
-		let mut slate = initial_invoice_slate_from_context(&secp, &context);
-		slate.amount += 1;
-		assert!(slate
-			.validate_invoice_initial_context(&secp, &context)
-			.is_err());
 	}
 
 	#[test]

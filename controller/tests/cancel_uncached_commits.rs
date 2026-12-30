@@ -257,9 +257,7 @@ fn cancel_rejects_unresolvable_inputs(test_dir: &str) -> Result<(), mwc_wallet_c
 			// Corrupt the tx log: add an input commitment that matches no
 			// wallet output.
 			let mut corrupted = tx.clone();
-			corrupted
-				.input_commits
-				.push(secp.commit_value(42).unwrap().try_into().unwrap());
+			corrupted.input_commits.push(secp.commit_value(42).unwrap());
 			{
 				wallet_lock!(api.wallet_inst, w);
 				let mut batch = w.batch(&secp, m)?;
@@ -488,7 +486,7 @@ fn cancel_preserves_reverted_output_owned_by_another_transaction(
 					TxLogEntryType::TxReceived,
 					historical_id,
 				);
-				historical.output_commits = vec![target.commit];
+				historical.output_commits = vec![target.commit.commitment()];
 
 				target.output.status = OutputStatus::Reverted;
 				batch.save(target.output.clone())?;
@@ -852,7 +850,7 @@ fn db_cancel_after_coinbase_deduplication() -> Result<(), mwc_wallet_controller:
 					.tx_log_iter()?
 					.find(|tx| {
 						tx.tx_type == TxLogEntryType::ConfirmedCoinbase
-							&& tx.output_commits.contains(&input.commit)
+							&& tx.output_commits.contains(input.commit.as_ref())
 					})
 					.unwrap();
 				let creator_id = creator.id;
@@ -875,7 +873,7 @@ fn db_cancel_after_coinbase_deduplication() -> Result<(), mwc_wallet_controller:
 					.tx_log_iter()?
 					.filter(|tx| {
 						tx.tx_type == TxLogEntryType::ConfirmedCoinbase
-							&& tx.output_commits.contains(&input.commit)
+							&& tx.output_commits.contains(input.commit.as_ref())
 					})
 					.map(|tx| tx.id)
 					.collect();

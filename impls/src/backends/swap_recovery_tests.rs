@@ -80,7 +80,7 @@ impl Fixture {
 						&input.key_id,
 					)
 					.unwrap(),
-					commit: Some(commit),
+					commit: Some(commit.commitment()),
 					mmr_index: input.mmr_index,
 					value: input.amount,
 					status: OutputStatus::Unspent,
@@ -183,6 +183,34 @@ fn swap_lock_deadline_after_reservation_releases_wallet_inputs() {
 		f.wallet.get(change, &None).unwrap().tx_log_entry,
 		Some(logs[0].id)
 	);
+}
+
+#[test]
+#[serial]
+fn swap_lock_rejects_an_unrelated_archived_cancellation() {
+	let mut f = Fixture::new(true);
+	let parent = f.context.unwrap_seller().unwrap().parent_key_id.clone();
+	let mut other = TxLogEntry::new(parent.clone(), TxLogEntryType::TxSentCancelled, 1);
+	other.tx_slate_id = Some(f.swap.lock_slate.slate.id);
+	{
+		let mut batch = f.wallet.batch_no_mask().unwrap();
+		batch.save_tx_log_entry(other.clone(), &parent).unwrap();
+		batch.archive_transaction(&other).unwrap();
+		batch.commit().unwrap();
+	}
+	let error = process_seller_lock_for_test(
+		&mut f.wallet,
+		&mut f.secp,
+		None,
+		&mut f.swap,
+		&f.context,
+		&f.confirmations,
+		|_, _| panic!("an unrelated swap lock must not reach publication"),
+	)
+	.unwrap_err();
+	assert!(error.to_string().contains("different transaction"));
+	f.assert_inputs(OutputStatus::Unspent);
+	assert_eq!(f.wallet.tx_log_iter().unwrap().count(), 0);
 }
 
 #[test]

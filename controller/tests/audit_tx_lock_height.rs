@@ -180,7 +180,7 @@ fn repeated_compact_lock_preserves_original_proof() -> Result<(), Box<dyn std::e
 				let (id, mmr, _) = context.get_outputs().first().expect("change output");
 				assert_eq!(context.output_build_heights, vec![(id.clone(), 10)]);
 				let stored_output = w.get(id, mmr)?;
-				let tx = w.get_stored_tx_by_uuid(&slate.id.to_string(), false)?;
+				let tx = w.get_stored_tx_by_uuid(&slate.id.to_string())?;
 				let output = &tx.outputs()[0];
 				assert_eq!(output.commitment(), original_output.commitment());
 				assert_eq!(output.proof, original_output.proof);
@@ -253,7 +253,7 @@ fn repeated_compact_lock_preserves_original_proof() -> Result<(), Box<dyn std::e
 			}
 			api.tx_lock_outputs(m, None, &slate, None, 0)?;
 			wallet_inst!(wallet1, w);
-			let tx = w.get_stored_tx_by_uuid(&slate.id.to_string(), false)?;
+			let tx = w.get_stored_tx_by_uuid(&slate.id.to_string())?;
 			assert_eq!(tx.outputs()[0].proof, original_output.proof);
 			Ok(())
 		},

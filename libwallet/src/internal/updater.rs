@@ -36,6 +36,7 @@ use mwc_wallet_util::mwc_core::{global, ser};
 use mwc_wallet_util::mwc_core::libtx::proof::ProofBuilder;
 use mwc_wallet_util::mwc_core::libtx::reward;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
+use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::secp::s2c::Opening;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_keychain::{Identifier, Keychain};
@@ -109,119 +110,88 @@ where
 
 	let keychain = wallet.keychain(secp, keychain_mask)?;
 
-	let tx_commits: HashSet<ValidatedCommitment> = tx
+	let tx_commits: HashSet<Commitment> = tx
 		.iter()
 		.flat_map(|tx| tx.input_commits.iter().chain(&tx.output_commits))
 		.copied()
 		.collect();
-	outputs.retain(|out| out.root_key_id == *parent_key_id);
+	// Filter cached identifiers before sorting or looking up cancellation
+	// status. Legacy outputs without a cache are derived once below.
+	outputs.retain(|out| {
+		out.root_key_id == *parent_key_id
+			&& tx.is_none_or(|tx| {
+				out.tx_log_entry == Some(tx.id)
+					|| (!tx_commits.is_empty()
+						&& out.commit.is_none_or(|c| tx_commits.contains(&c)))
+			})
+	});
 	outputs.sort_by_key(|out| out.n_child);
 
-	// Key: tx_log id;  Value: true if active, false if cancelled
-	let mut tx_log_is_active: HashMap<u32, bool> = wallet
-		.tx_log_iter()?
-		.filter(|tx_log| tx_log.parent_key_id == *parent_key_id)
-		.map(|tx_log| (tx_log.id, !tx_log.is_cancelled()))
-		.collect();
-
-	// A cancelled transaction can move to the archive after its outputs. Resolve
-	// missing cancellation status there, while keeping live records authoritative.
-	let archived_tx_ids: HashSet<u32> = outputs
+	// Resolve only IDs whose cancellation status can affect this result.
+	let mut cancelled = HashSet::new();
+	let pending_ids: HashSet<u32> = outputs
 		.iter()
 		.filter(|out| {
-			out.status == OutputStatus::Unconfirmed || out.status == OutputStatus::Reverted
+			matches!(
+				out.status,
+				OutputStatus::Unconfirmed | OutputStatus::Reverted
+			)
 		})
 		.filter_map(|out| out.tx_log_entry)
-		.filter(|id| !tx_log_is_active.contains_key(id))
 		.collect();
-	if !archived_tx_ids.is_empty() {
-		tx_log_is_active.extend(
-			wallet
-				.tx_log_archive_iter()?
-				.filter(|tx_log| {
-					tx_log.parent_key_id == *parent_key_id && archived_tx_ids.contains(&tx_log.id)
-				})
-				.map(|tx_log| (tx_log.id, !tx_log.is_cancelled())),
-		);
+	for id in pending_ids {
+		if wallet
+			.tx_log_by_id(parent_key_id, id)?
+			.is_some_and(|tx| tx.is_cancelled())
+		{
+			cancelled.insert(id);
+		}
 	}
 
-	let mut res: Vec<OutputCommitMapping> = Vec::new();
-
+	let mut res = Vec::new();
+	let mut skip = pagination_start.unwrap_or(0);
 	for out in outputs {
-		// Filtering out Unconfirmed from cancelled (not active) transactions
 		if (out.status == OutputStatus::Unconfirmed || out.status == OutputStatus::Reverted)
-			&& !tx_log_is_active
-				.get(&out.tx_log_entry.clone().unwrap_or(u32::MAX))
-				.unwrap_or(&true)
+			&& out.tx_log_entry.is_some_and(|id| cancelled.contains(&id))
 		{
 			continue;
 		}
 
-		// A direct log association is authoritative. Older records may only
-		// match by the commitment derived from the output key.
-		let needs_match = tx
-			.as_ref()
-			.is_some_and(|tx| out.tx_log_entry != Some(tx.id));
-		if needs_match && tx_commits.is_empty() {
+		// A legacy match must be resolved before it counts toward the page.
+		// Other missing identifiers only need derivation for returned rows.
+		let mut derived = None;
+		if out.commit.is_none() && tx.is_some_and(|tx| out.tx_log_entry != Some(tx.id)) {
+			let commit = out.commitment_id(secp, &keychain)?;
+			if !tx_commits.contains(commit.as_ref()) {
+				continue;
+			}
+			derived = Some(commit);
+		}
+		if let Some(remaining) = skip.checked_sub(1) {
+			skip = remaining;
 			continue;
 		}
-		let commit = out.commitment(secp, &keychain)?;
-		if needs_match && !tx_commits.contains(&commit) {
-			continue;
-		}
+		let commit = match (out.commit, derived) {
+			(Some(commit), _) => ValidatedCommitment::new(secp, commit)?,
+			(None, Some(commit)) => commit,
+			(None, None) => out.commitment_id(secp, &keychain)?,
+		};
 		res.push(OutputCommitMapping {
 			output: out,
 			commit,
 		});
-	}
-
-	if pagination_len.is_some() || pagination_start.is_some() {
-		let default_len = u32::try_from(res.len()).map_err(|_| {
-			Error::DataOverflow(format!(
-				"updater::retrieve_outputs, output result count exceeds u32 pagination limit, result_len={}",
-				res.len()
-			))
-		})?;
-		let pag_len = pagination_len.unwrap_or(default_len);
-		let pagination_start = pagination_start.unwrap_or(0);
-		let mut pag_vec = Vec::new();
-
-		let mut pre_count: u32 = 0;
-		let mut count: u32 = 0;
-		for n in res {
-			if pre_count >= pagination_start {
-				pag_vec.push(n);
-				// res.len() was proven to fit u32, so the counter cannot overflow.
-				#[allow(
-					clippy::arithmetic_side_effects,
-					reason = "the source Vec length was converted to u32 successfully"
-				)]
-				{
-					count += 1;
-				}
-				if count == pag_len {
-					break;
-				}
-			}
-			#[allow(
-				clippy::arithmetic_side_effects,
-				reason = "the source Vec length was converted to u32 successfully"
-			)]
-			{
-				pre_count += 1;
-			}
+		if pagination_len.is_some_and(|len| res.len() == len as usize) {
+			break;
 		}
-		Ok(pag_vec)
-	} else {
-		Ok(res)
 	}
+	Ok(res)
 }
 
 #[allow(
 	clippy::arithmetic_side_effects,
 	reason = "transaction amount differences use arbitrary-precision BigInt and cannot integer-overflow"
 )]
-fn filter_tx_entry(
+fn matches_advanced_tx_filter(
 	tx_entry: &TxLogEntry,
 	query_args: &RetrieveTxQueryArgs,
 	parent_key_id: Option<&Identifier>,
@@ -410,14 +380,14 @@ where
 	let mut return_txs: Vec<TxLogEntry> = Vec::new();
 	// Apply simple bool, GTE or LTE fields
 	for tx in wallet.tx_log_iter()? {
-		if filter_tx_entry(&tx, query_args, parent_key_id) {
+		if matches_advanced_tx_filter(&tx, query_args, parent_key_id) {
 			return_txs.push(tx);
 		}
 	}
 
 	if height_limit == 0 {
 		for tx in wallet.tx_log_archive_iter()? {
-			if filter_tx_entry(&tx, query_args, parent_key_id) {
+			if matches_advanced_tx_filter(&tx, query_args, parent_key_id) {
 				return_txs.push(tx);
 			}
 		}
@@ -474,68 +444,28 @@ where
 	Ok(return_txs)
 }
 
-fn filter_tx_entry2(
-	tx_entry: &TxLogEntry,
+fn matches_tx_filter(
+	tx: &TxLogEntry,
 	parent_key_id: Option<&Identifier>,
 	tx_id: Option<u32>,
-	tx_slate_id: &Option<Uuid>,
+	tx_slate_id: Option<Uuid>,
 	outstanding_only: bool,
 ) -> bool {
-	let f_pk = match parent_key_id {
-		Some(k) => tx_entry.parent_key_id == *k,
-		None => true,
-	};
-	let f_tx_id = match tx_id {
-		Some(i) => tx_entry.id == i,
-		None => true,
-	};
-	let f_txs = match tx_slate_id {
-		Some(t) => tx_entry.tx_slate_id == Some(*t),
-		None => true,
-	};
-	let f_outstanding = match outstanding_only {
-		true => {
-			!tx_entry.confirmed
-				&& (tx_entry.tx_type == TxLogEntryType::TxReceived
-					|| tx_entry.tx_type == TxLogEntryType::TxSent
-					|| tx_entry.tx_type == TxLogEntryType::TxReverted)
-		}
-		false => true,
-	};
-	// Miners doesn't like the fact that CoinBase tx can be unconfirmed. That is we are hiding them for Rest API and for UI
-	let non_confirmed_coinbase =
-		!tx_entry.confirmed && (tx_entry.tx_type == TxLogEntryType::ConfirmedCoinbase);
-
-	f_pk && f_tx_id && f_txs && f_outstanding && !non_confirmed_coinbase
-}
-
-/// Retrieve matching entries from the active transaction-log namespace only.
-/// Callers which also need historical records should use [`retrieve_txs`],
-/// which can fall back to the archive when no active exact match exists.
-pub(super) fn retrieve_txs_from_active_log<'a, T: ?Sized, C, K>(
-	wallet: &T,
-	tx_id: Option<u32>,
-	tx_slate_id: &Option<Uuid>,
-	parent_key_id: Option<&Identifier>,
-	outstanding_only: bool,
-) -> Result<Vec<TxLogEntry>, Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
-	Ok(wallet
-		.tx_log_iter()?
-		.filter(|tx_entry| {
-			filter_tx_entry2(
-				tx_entry,
-				parent_key_id,
-				tx_id,
-				tx_slate_id,
-				outstanding_only,
-			)
-		})
-		.collect())
+	// Hide unconfirmed coinbase entries from the API and UI.
+	if !tx.confirmed && tx.tx_type == TxLogEntryType::ConfirmedCoinbase {
+		return false;
+	}
+	parent_key_id.is_none_or(|parent| tx.parent_key_id == *parent)
+		&& tx_id.is_none_or(|id| tx.id == id)
+		&& tx_slate_id.is_none_or(|id| tx.tx_slate_id == Some(id))
+		&& (!outstanding_only
+			|| (!tx.confirmed
+				&& matches!(
+					tx.tx_type,
+					TxLogEntryType::TxSent
+						| TxLogEntryType::TxReceived
+						| TxLogEntryType::TxReverted
+				)))
 }
 
 /// Retrieve all of the transaction entries, or a particular entry
@@ -545,9 +475,9 @@ where
 /// entries with a confirmation height below `filter_tip_height - 4 * DAY_HEIGHT`
 /// are omitted, except outstanding transactions, which remain visible at any age.
 /// Entries without a confirmation height, including cancelled/reverted entries,
-/// are included when created within the last four days. This uses creation time,
-/// not cancellation time. Such entries are only archived after five days, so the
-/// recent listing can omit the archive. A chain younger than four days keeps all
+/// are included when created within the last four days. The cutoff uses creation
+/// time. The consensus horizon currently exceeds this window, so the recent
+/// listing can omit the archive. A chain younger than four days keeps all
 /// entries, as does a disabled filter.
 /// The filter is a coarse display convenience (listing recent transactions,
 /// e.g. for backup review), not an exact time window, so the reference height
@@ -601,25 +531,25 @@ where
 			height_limit,
 		)?
 	} else {
-		txs = retrieve_txs_from_active_log(
-			wallet,
-			tx_id,
-			&tx_slate_id,
-			parent_key_id,
-			outstanding_only,
-		)?;
-
-		if !(((tx_id.is_some() || tx_slate_id.is_some()) && !txs.is_empty()) || height_limit > 0) {
-			for tx_entry in wallet.tx_log_archive_iter()? {
-				if filter_tx_entry2(
-					&tx_entry,
-					parent_key_id,
-					tx_id,
-					&tx_slate_id,
-					outstanding_only,
-				) {
-					txs.push(tx_entry)
-				}
+		let matches = |entry: &TxLogEntry| {
+			matches_tx_filter(entry, parent_key_id, tx_id, tx_slate_id, outstanding_only)
+		};
+		// Account and ID select a single record. A UUID can identify both
+		// sides of a self-transfer. Both lookups cover the entire history.
+		if let (Some(parent), Some(id)) = (parent_key_id, tx_id) {
+			txs = wallet
+				.tx_log_by_id(parent, id)?
+				.into_iter()
+				.filter(matches)
+				.collect();
+		} else if let Some(slate_id) = tx_slate_id {
+			txs = wallet.tx_log_by_slate_id(&slate_id)?;
+			txs.retain(matches);
+		} else {
+			txs = wallet.tx_log_iter()?.filter(matches).collect();
+			// Only a recent listing can omit the archived portion.
+			if height_limit == 0 || tx_id.is_some() {
+				txs.extend(wallet.tx_log_archive_iter()?.filter(matches));
 			}
 		}
 
@@ -806,7 +736,7 @@ impl AccountTotals {
 		out: &OutputData,
 		height: u64,
 		confirmations: u64,
-		cancelled: &HashSet<(Identifier, u32)>,
+		cancelled: bool,
 		manually_locked: &HashSet<ValidatedCommitment>,
 		derive_commit: impl FnOnce(&OutputData) -> Result<ValidatedCommitment, Error>,
 	) -> Result<(), Error> {
@@ -825,11 +755,7 @@ impl AccountTotals {
 				}
 			}
 			OutputStatus::Unconfirmed => {
-				if out.is_coinbase
-					|| out
-						.tx_log_entry
-						.is_some_and(|id| cancelled.contains(&(out.root_key_id.clone(), id)))
-				{
+				if out.is_coinbase || cancelled {
 					return Ok(());
 				}
 				if confirmations == 0 {
@@ -870,16 +796,25 @@ where
 		println!("updater: the current_height is {}", height);
 	}
 
-	// Transaction IDs are allocated independently under each account path.
-	let cancelled = wallet
-		.tx_log_iter()?
-		.filter(|tx| tx.is_cancelled() && include(&tx.parent_key_id))
-		.map(|tx| (tx.parent_key_id, tx.id))
-		.collect();
+	// Only unconfirmed outputs need a transaction status. IDs are account-local.
+	let mut cancelled: HashMap<(Identifier, u32), bool> = HashMap::new();
 	let manually_locked = parse_manual_locks(&manually_locked_outputs)?;
 	let mut totals = HashMap::new();
 	for out in wallet.iter()? {
 		if include(&out.root_key_id) {
+			let is_cancelled = match (&out.status, out.tx_log_entry) {
+				(OutputStatus::Unconfirmed, Some(id)) if !out.is_coinbase => {
+					match cancelled.entry((out.root_key_id.clone(), id)) {
+						std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+						std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+							wallet
+								.tx_log_by_id(&out.root_key_id, id)?
+								.is_some_and(|tx| tx.is_cancelled()),
+						),
+					}
+				}
+				_ => false,
+			};
 			totals
 				.entry(out.root_key_id.clone())
 				.or_insert_with(AccountTotals::default)
@@ -887,7 +822,7 @@ where
 					&out,
 					height,
 					minimum_confirmations,
-					&cancelled,
+					is_cancelled,
 					&manually_locked,
 					|out| wallet.calc_commit(secp, keychain_mask, out.value, &out.key_id),
 				)?;
@@ -924,7 +859,7 @@ where
 		.wallet_info(height, minimum_confirmations)
 }
 
-/// Scan active transactions and outputs once for all listed accounts. Include empty
+/// Scan outputs once for all accounts and look up pending transaction IDs. Include empty
 /// accounts and return them in the same path order as list_accounts.
 pub fn retrieve_account_balances<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
@@ -1128,8 +1063,6 @@ where
 	let amount = reward(context_id, block_fees.fees, height)
 		.map_err(|e| Error::GenericError(format!("Unable to calculate coinbase reward, {}", e)))?;
 	let keychain = wallet.keychain(secp, keychain_mask)?;
-	let commit = wallet.calc_commit(secp, keychain_mask, amount, key_id)?;
-
 	// Build the complete response before committing the wallet record. If
 	// output or kernel construction fails, the node never learns this key and
 	// the wallet must not retain a candidate that the call did not return.
@@ -1157,7 +1090,7 @@ where
 		key_id: key_id.clone(),
 		n_child: keys::output_child_index(key_id)?,
 		mmr_index: None,
-		commit: Some(commit),
+		commit: Some(out.commitment()),
 		value: amount,
 		status: OutputStatus::Unconfirmed,
 		height,
@@ -1311,7 +1244,7 @@ mod retrieve_output_tests {
 			root_key_id: Identifier::zero(),
 			key_id: Identifier::zero(),
 			n_child: 0,
-			commit,
+			commit: commit.map(|c| c.commitment()),
 			mmr_index: None,
 			value: 10,
 			status: OutputStatus::Unspent,

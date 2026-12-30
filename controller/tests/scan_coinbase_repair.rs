@@ -96,7 +96,8 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 			variant.value += 1_000_000;
 			variant.commit = Some(
 				w.calc_commit(&secp, mask, variant.value, &variant.key_id)
-					.unwrap(),
+					.unwrap()
+					.commitment(),
 			);
 			variant.tx_log_entry = None;
 			variant.status = status;
@@ -116,7 +117,8 @@ fn scan_repairs_coinbase_records_in_one_pass() {
 		next.value += 2_000_000;
 		next.commit = Some(
 			w.calc_commit(&secp, mask, next.value, &next.key_id)
-				.unwrap(),
+				.unwrap()
+				.commitment(),
 		);
 		next.status = libwallet::OutputStatus::Unconfirmed;
 		next.tx_log_entry = None;

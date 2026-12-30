@@ -158,7 +158,6 @@ where
 	let mut owner_api = Owner::new(context_id, wallet_inst, None)?;
 	let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
 
-	let mut wallet_opened = false;
 	loop {
 		match reader.readline(PROMPT) {
 			Ok(command) => {
@@ -206,42 +205,33 @@ where
 									false,
 									None,
 								) {
-									Ok(m) => {
-										wallet_opened = true;
-										m
+									Ok(m) => m,
+									Err(e @ (mwc_wallet_libwallet::Error::TransactionIndex(_)
+										| mwc_wallet_libwallet::Error::SpendIndex(_))) => {
+										return Err(e.into());
 									}
 									Err(e) => {
 										cli_message!("{}", e);
-										None
+										continue;
 									}
 								};
 
+								let wallet_inst = lc.wallet_inst()?;
 								#[cfg(feature = "swaps")]
-								{
-									let wallet_inst = lc.wallet_inst()?;
-									mwc_wallet_libwallet::swap::trades::init_swap_trade_backend(
-										wallet_inst.get_context_id(),
-										wallet_inst.get_data_file_dir(),
-										&wallet_config.swap_electrumx_addr,
-										&wallet_config.eth_swap_contract_address,
-										&wallet_config.erc20_swap_contract_address,
-										&wallet_config.eth_infura_project_id,
-									)?;
-								}
+								mwc_wallet_libwallet::swap::trades::init_swap_trade_backend(
+									wallet_inst.get_context_id(),
+									wallet_inst.get_data_file_dir(),
+									&wallet_config.swap_electrumx_addr,
+									&wallet_config.eth_swap_contract_address,
+									&wallet_config.erc20_swap_contract_address,
+									&wallet_config.eth_infura_project_id,
+								)?;
 
-								if wallet_opened {
-									let wallet_inst = lc.wallet_inst()?;
-									// Account name comes from open argument, next from global param, next 'default'
-									let account_name: String = match args.value_of("account") {
-										Some(account) => account.to_string(),
-										None => match &global_wallet_args.account {
-											Some(account) => account.clone(),
-											None => "default".to_string(),
-										},
-									};
-									wallet_inst.set_parent_key_id_by_name(account_name.as_str())?;
-									global_wallet_args.account = Some(account_name);
-								}
+								let account_name = args.value_of("account")
+									.or(global_wallet_args.account.as_deref())
+									.unwrap_or("default");
+								wallet_inst.set_parent_key_id_by_name(account_name)?;
+								global_wallet_args.account = Some(account_name.to_owned());
 								mask
 							}
 							Some(("close", _)) => {

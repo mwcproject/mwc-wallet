@@ -61,7 +61,7 @@ fn coinbase_key_reuse_test_impl(test_dir: &str) -> Result<(), Error> {
 			root_key_id: parent_key_id,
 			key_id: key_id.clone(),
 			n_child: mwc_wallet_libwallet::internal::keys::output_child_index(&key_id)?,
-			commit: Some(commit),
+			commit: Some(commit.commitment()),
 			mmr_index: None,
 			value,
 			status: OutputStatus::Unconfirmed,
@@ -115,7 +115,7 @@ fn coinbase_key_reuse_test_impl(test_dir: &str) -> Result<(), Error> {
 			root_key_id: parent_key_id,
 			key_id: key_id.clone(),
 			n_child: mwc_wallet_libwallet::internal::keys::output_child_index(&key_id)?,
-			commit: Some(commit),
+			commit: Some(commit.commitment()),
 			mmr_index: None,
 			value,
 			status: OutputStatus::Unconfirmed,
@@ -319,7 +319,9 @@ fn scan_older_coinbase_job(
 		.commit;
 	let output_a = {
 		wallet_inst!(wallet, w);
-		w.iter()?.find(|out| out.commit == Some(commit_a)).unwrap()
+		w.iter()?
+			.find(|out| out.commit == Some(commit_a.commitment()))
+			.unwrap()
 	};
 	let request_b = BlockFees {
 		fees: 1_000_000,
@@ -364,7 +366,7 @@ fn scan_older_coinbase_job(
 		wallet_inst!(wallet, w);
 		assert_eq!(
 			w.get(&key_b, &None)?.commit,
-			Some(coinbase_b.output.identifier.commit)
+			Some(coinbase_b.output.identifier.commit.commitment())
 		);
 		if !reuse_key {
 			assert_eq!(w.get(&output_a.key_id, &None)?, output_a);
@@ -417,7 +419,7 @@ fn scan_older_coinbase_job(
 		assert!(recovered.mmr_index.is_some());
 		let logs: Vec<mwc_wallet_libwallet::TxLogEntry> = w
 			.tx_log_iter()?
-			.filter(|tx| tx.output_commits.contains(&commit_a))
+			.filter(|tx| tx.output_commits.contains(commit_a.as_ref()))
 			.collect();
 		assert_eq!(logs.len(), 1);
 		assert!(logs[0].confirmed);
@@ -439,10 +441,7 @@ fn scan_older_coinbase_job(
 				1,
 				true,
 				&parent,
-				&Some(std::collections::HashSet::from([coinbase_b
-					.output
-					.identifier
-					.commit])),
+				Some(&|commit| coinbase_b.output.identifier.commit.as_ref() == commit),
 				false,
 				0,
 				1,

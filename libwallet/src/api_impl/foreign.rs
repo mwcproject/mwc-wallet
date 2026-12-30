@@ -32,7 +32,7 @@ use crate::{
 };
 #[cfg(feature = "swaps")]
 use crate::{WalletInst, WalletLCProvider};
-use mwc_wallet_util::mwc_core::core::{amount_to_hr_string, ValidatedCommitment};
+use mwc_wallet_util::mwc_core::core::{ValidatedCommitment, amount_to_hr_string};
 use mwc_wallet_util::mwc_crates::ed25519_dalek;
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::log::{debug, info};
@@ -314,9 +314,8 @@ where
 	// 1. Check this UUID across active and archived records in every account.
 	// A matching send may be a self-transfer, but its amount must agree.
 	let mut self_send = false;
-	let existing_txs = w.tx_log_iter()?.chain(w.tx_log_archive_iter()?);
-	for t in existing_txs.filter(|tx| tx.tx_slate_id == Some(ret_slate.id)) {
-		t.validate_receive_collision(slate.id, slate.amount)?;
+	for t in tx::check_slate_id_reservation(&*w, &ret_slate.id)? {
+		t.validate_self_send(slate.id, slate.amount)?;
 		self_send |= t.tx_type == TxLogEntryType::TxSent;
 
 		// Keep offset reuse account-local: a cross-account self-send has a
@@ -337,7 +336,8 @@ where
 			let offset_skey = slate_offset.secret_key(&secp)?;
 			let offset_pubkey = PublicKey::from_secret_key(&secp, &offset_skey)?;
 			let offset_commit = Commitment::from_pubkey(&secp, &offset_pubkey)?;
-			if offset.commitment() == offset_commit {
+			secp.validate_commitment(&offset)?;
+			if offset == offset_commit {
 				return Err(Error::TransactionWithSameOffsetAlreadyReceived(
 					offset.to_hex(),
 				));
@@ -660,17 +660,13 @@ where
 	if slate.compact_slate {
 		sl.adjust_offset(secp, &w.keychain(secp, keychain_mask)?, &context)?;
 
-		// Use the original issuer keys even if this wallet also paid the invoice.
-		let mut temp_ctx = context.clone();
-		temp_ctx.sec_key = context.initial_sec_key.clone();
-		temp_ctx.sec_nonce = context.initial_sec_nonce.clone();
 		selection::repopulate_tx(
 			&mut *w,
 			secp,
 			keychain_mask,
 			tx_session,
 			&mut sl,
-			&temp_ctx,
+			&context,
 			false,
 			None,
 			#[cfg(feature = "test-support")]
@@ -684,7 +680,7 @@ where
 
 	// 6. Require one TxReceived entry for the restored amount and verify
 	// that every output it credits appears in the transaction.
-	let entry = tx::finalization_entry(w, keychain_mask, tx_session.as_deref(), &sl, true)?;
+	let entry = tx::resolve_finalization_entry(w, tx_session.as_deref(), &sl, true)?;
 	// 7. Independently derive our commitments from the private output IDs and
 	// amounts. This prevents a payer's change from being counted as our credit.
 	let mut expected = context
@@ -692,12 +688,14 @@ where
 		.iter()
 		.map(|(id, _, value)| w.calc_commit(secp, keychain_mask, *value, id))
 		.collect::<Result<Vec<ValidatedCommitment>, Error>>()?;
-	let mut credited = entry.output_commits.clone();
+	let mut credited: Vec<&Commitment> = entry.output_commits.iter().collect();
 	// Sorting permits reordering while still detecting missing, extra or
 	// repeated commitments. The credit must also belong to the issuing account.
-	expected.sort_unstable_by_key(|c| c.commitment());
-	credited.sort_unstable_by_key(|c| c.commitment());
-	if entry.parent_key_id != context.parent_key_id || credited != expected {
+	expected.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+	credited.sort_unstable();
+	if entry.parent_key_id != context.parent_key_id
+		|| !credited.into_iter().eq(expected.iter().map(AsRef::as_ref))
+	{
 		return Err(Error::SlateValidation(
 			"Invoice receive entry does not match the issuer context".to_owned(),
 		));
@@ -811,9 +809,7 @@ where
 /// this wallet as its recipient. Inbound receive paths (e.g. the foreign
 /// API) require this so that a reflected or misdirected request is rejected.
 /// Owner-side flows pass `false`: they legitimately process slatepacks this
-/// wallet sent, such as `tx_lock_outputs` on its own outgoing slatepack or
-/// paying its own invoice request, where the wallet is the sender rather
-/// than the recipient.
+/// wallet sent, such as `tx_lock_outputs` on its own outgoing slatepack.
 pub fn decrypt_slate<'a, T: ?Sized, C, K>(
 	w: &mut T,
 	secp: &Secp256k1,

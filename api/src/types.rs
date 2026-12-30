@@ -419,7 +419,7 @@ impl EncryptionErrorResponse {
 	}
 }
 
-/// API transaction logs expose input and output commitments as hex strings.
+/// API transaction logs expose commitments as hex strings.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(crate = "serde")]
 pub struct TxLogEntryAPI {
@@ -471,18 +471,17 @@ pub struct TxLogEntryAPI {
 	#[serde(default)]
 	pub kernel_lookup_min_height: Option<u64>,
 	#[serde(default)]
-	pub input_commits: Vec<String>,
-	/// Output commits as Strings, defined for send & recieve
+	pub input_commits: Vec<ValidatedCommitment>,
 	#[serde(default)]
-	pub output_commits: Vec<String>,
+	pub output_commits: Vec<ValidatedCommitment>,
 	#[serde(with = "option_duration_as_secs", default)]
 	pub reverted_after: Option<Duration>,
 }
 
 impl TxLogEntryAPI {
-	/// Return a new blank with TS initialised with next entry
-	pub fn from_txlogentry(tle: &TxLogEntry) -> Self {
-		TxLogEntryAPI {
+	/// Validate the stored commitments before returning a transaction to a client.
+	pub fn from_txlogentry(tle: &TxLogEntry) -> Result<Self, Error> {
+		Ok(Self {
 			parent_key_id: tle.parent_key_id.clone(),
 			tx_type: tle.tx_type.clone(),
 			address: tle.address.clone(),
@@ -500,13 +499,34 @@ impl TxLogEntryAPI {
 			ttl_cutoff_height: tle.ttl_cutoff_height.clone(),
 			messages: tle.messages.clone(),
 			stored_tx: tle.stored_tx.clone(),
-			kernel_excess: tle.kernel_excess.clone(),
-			kernel_offset: tle.kernel_offset.clone(),
+			kernel_excess: tle
+				.kernel_excess
+				.map(ValidatedCommitment::try_from)
+				.transpose()?,
+			kernel_offset: tle
+				.kernel_offset
+				.map(ValidatedCommitment::try_from)
+				.transpose()?,
 			kernel_lookup_min_height: tle.kernel_lookup_min_height.clone(),
-			input_commits: tle.input_commits.iter().map(ToHex::to_hex).collect(),
-			output_commits: tle.output_commits.iter().map(ToHex::to_hex).collect(),
+			input_commits: tle
+				.input_commits
+				.iter()
+				.copied()
+				.map(ValidatedCommitment::try_from)
+				.collect::<Result<_, _>>()?,
+			output_commits: tle
+				.output_commits
+				.iter()
+				.copied()
+				.map(ValidatedCommitment::try_from)
+				.collect::<Result<_, _>>()?,
 			reverted_after: tle.reverted_after.clone(),
-		}
+		})
+	}
+
+	/// Convert a complete history page, propagating any invalid commitment.
+	pub fn from_txlogentries(entries: &[TxLogEntry]) -> Result<Vec<Self>, Error> {
+		entries.iter().map(Self::from_txlogentry).collect()
 	}
 
 	fn default_parent_key_id() -> Identifier {
@@ -518,6 +538,48 @@ impl TxLogEntryAPI {
 
 	fn default_tx_type() -> TxLogEntryType {
 		TxLogEntryType::TxSent
+	}
+}
+
+#[test]
+fn transaction_history_validates_commitments_and_preserves_hex() {
+	let hex = "0974e00703b771aaed85d3ff0c2050018a0b648078b3793fabb19dd9ce97b07efb";
+	let commit = hex.parse::<ValidatedCommitment>().unwrap().commitment();
+	let mut entry = TxLogEntry::new(Identifier::zero(), TxLogEntryType::TxSent, 1);
+	entry.kernel_excess = Some(commit);
+	entry.kernel_offset = Some(commit);
+	entry.input_commits.push(commit);
+	entry.output_commits.push(commit);
+	let json = serde_json::to_value(TxLogEntryAPI::from_txlogentry(&entry).unwrap()).unwrap();
+	assert_eq!(json["input_commits"][0], hex);
+	assert_eq!(json["output_commits"][0], hex);
+	serde_json::from_value::<TxLogEntryAPI>(json.clone()).unwrap();
+	assert_eq!(json["kernel_excess"], hex);
+	assert_eq!(json["kernel_offset"], hex);
+
+	let mut invalid = commit;
+	invalid.0[1..].fill(0xff);
+	entry.kernel_excess = Some(invalid);
+	assert!(TxLogEntryAPI::from_txlogentry(&entry).is_err());
+	entry.kernel_excess = None;
+	entry.kernel_offset = Some(invalid);
+	assert!(TxLogEntryAPI::from_txlogentry(&entry).is_err());
+	entry.kernel_offset = None;
+	entry.input_commits.push(invalid);
+	assert!(TxLogEntryAPI::from_txlogentry(&entry).is_err());
+	entry.input_commits.pop();
+	entry.output_commits.push(invalid);
+	assert!(TxLogEntryAPI::from_txlogentries(&[entry]).is_err());
+
+	for path in [
+		"/kernel_excess",
+		"/kernel_offset",
+		"/input_commits/0",
+		"/output_commits/0",
+	] {
+		let mut encoded = json.clone();
+		*encoded.pointer_mut(path).unwrap() = Value::String(invalid.to_hex());
+		assert!(serde_json::from_value::<TxLogEntryAPI>(encoded).is_err());
 	}
 }
 

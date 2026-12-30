@@ -42,15 +42,9 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let found = wallet
-		.tx_log_iter()?
-		.chain(wallet.tx_log_archive_iter()?)
-		.any(|tx| {
-			tx.tx_type == TxLogEntryType::TxReceived
-				&& tx.tx_slate_id == Some(*slate_id)
-				&& (!finalized_only || tx.stored_tx.is_some())
-		});
-	Ok(found)
+	Ok(wallet.tx_log_by_slate_id(slate_id)?.into_iter().any(|tx| {
+		tx.tx_type == TxLogEntryType::TxReceived && (!finalized_only || tx.stored_tx.is_some())
+	}))
 }
 
 /// ForeignAPI Middleware Check callback

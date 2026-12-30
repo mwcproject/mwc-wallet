@@ -37,8 +37,6 @@ use mwc_wallet_util::mwc_crates::chacha20poly1305::{
 	aead::{AeadInOut, KeyInit},
 };
 #[cfg(feature = "swaps")]
-use mwc_wallet_util::mwc_crates::serde_json;
-#[cfg(feature = "swaps")]
 use mwc_wallet_util::sensitive;
 
 use mwc_wallet_libwallet::internal::keys::canonicalize_stored_identifier;
@@ -46,7 +44,9 @@ use mwc_wallet_libwallet::reply_cache::ReplyCache;
 use mwc_wallet_libwallet::slate_process::SlateProcessTracker;
 #[cfg(feature = "swaps")]
 use mwc_wallet_libwallet::swap::ethereum::EthereumWallet;
-use mwc_wallet_libwallet::types::U64_DATA_IDX_LAST_CONFIRMED_HEIGHT;
+use mwc_wallet_libwallet::types::{
+	FLAG_SPEND_INDEX_MIGRATED, FLAG_TX_UUID_INDEX_MIGRATED, U64_DATA_IDX_LAST_CONFIRMED_HEIGHT,
+};
 use mwc_wallet_libwallet::{
 	AcctPathMapping, Context, Error, NodeClient, OutputData, ScannedBlockInfo, TxLogEntry, TxProof,
 	WalletBackend, WalletOutputBatch,
@@ -55,10 +55,13 @@ use mwc_wallet_util::file::replace_owner_only_file_with;
 use mwc_wallet_util::mwc_core::core::{Transaction, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::ser;
 use mwc_wallet_util::mwc_crates::secp::Secp256k1;
-use mwc_wallet_util::mwc_crates::secp::constants::SECRET_KEY_SIZE;
+use mwc_wallet_util::mwc_crates::secp::constants::{PEDERSEN_COMMITMENT_SIZE, SECRET_KEY_SIZE};
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
+use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
+use mwc_wallet_util::mwc_crates::uuid::Uuid;
+use mwc_wallet_util::mwc_crates::{serde, serde_json};
 use mwc_wallet_util::mwc_keychain::{
-	ChildNumber, ExtKeychain, Identifier, Keychain, SwitchCommitmentType,
+	ChildNumber, ExtKeychain, IDENTIFIER_SIZE, Identifier, Keychain, SwitchCommitmentType,
 };
 use mwc_wallet_util::mwc_store::{self, option_to_not_found, to_key, to_key_u64, u64_to_key};
 use mwc_wallet_util::mwc_util;
@@ -97,6 +100,8 @@ const ETHEREUM_WALLET_MASK_AAD: &[u8] = b"mwc-wallet/ethereum-wallet/v1";
 const TX_LOG_ENTRY_PREFIX: u8 = b't';
 const TX_ARCHIVE_LOG_ENTRY_PREFIX: u8 = b'T';
 const TX_LOG_ID_PREFIX: u8 = b'i';
+const TX_UUID_PREFIX: u8 = b'u';
+const SPEND_INDEX_PREFIX: u8 = b's';
 const ACCOUNT_PATH_MAPPING_PREFIX: u8 = b'a';
 const LAST_SCANNED_BLOCK: u8 = b'm'; // pre v3.0 was l
 									 // Single u64 values. See U64_DATA_IDX_ for available indexes
@@ -394,6 +399,314 @@ fn output_db_key(prefix: u8, output: &OutputData) -> Result<Vec<u8>, Error> {
 	}
 }
 
+// u: || 16 UUID bytes || complete t: or T: key. A self-send can have several
+// entries across accounts. The index stores no transaction data.
+fn tx_uuid_index_key(slate_id: &Uuid, primary: &[u8]) -> Vec<u8> {
+	let mut key = to_key(TX_UUID_PREFIX, slate_id.as_bytes());
+	key.extend_from_slice(primary);
+	key
+}
+
+fn check_tx_log_key(key: &[u8], parent: &Identifier, id: u32) -> Result<(), Error> {
+	let Some(prefix @ (TX_LOG_ENTRY_PREFIX | TX_ARCHIVE_LOG_ENTRY_PREFIX)) = key.first().copied()
+	else {
+		return Err(Error::Backend("Invalid transaction log namespace".into()));
+	};
+	if key != to_key_u64(prefix, parent.to_bytes(), u64::from(id))? {
+		return Err(Error::Backend("Inconsistent transaction log key".into()));
+	}
+	Ok(())
+}
+
+// Read only the identity fields of the length-prefixed TxLogEntry JSON when
+// building or checking the index. Avoid allocating commitment lists.
+#[derive(serde::Deserialize)]
+#[serde(crate = "serde")]
+struct TxLogIdentity {
+	parent_key_id: Identifier,
+	id: u32,
+	tx_slate_id: Option<Uuid>,
+}
+
+impl NetworkReadable for TxLogIdentity {
+	fn read_network<R: ser::NetworkReader>(reader: &mut R) -> Result<Self, ser::Error> {
+		serde_json::from_slice(&reader.read_bytes_len_prefix()?).map_err(|e| {
+			ser::Error::CorruptedData(format!("Invalid transaction log identity: {}", e))
+		})
+	}
+}
+
+/// Build the UUID index once. On later opens check both logs and the index
+/// in the same snapshot, without modifying the index or retaining the history.
+fn initialize_tx_uuid_index(db: &mwc_store::Batch<'_>) -> Result<(), Error> {
+	let flag = u64_to_key(FLAGS, FLAG_TX_UUID_INDEX_MIGRATED)?;
+	let build = match db.get_ser::<u64>(&flag)? {
+		None => true,
+		Some(FLAG_TX_UUID_INDEX_MIGRATED) => false,
+		Some(_) => return Err(Error::Backend("Invalid UUID index migration flag".into())),
+	};
+
+	let mut missing = HashSet::new();
+	let mut expected = 0usize;
+	for namespace in [TX_LOG_ENTRY_PREFIX, TX_ARCHIVE_LOG_ENTRY_PREFIX] {
+		let rows = db.iter(&[namespace], |key, mut value| {
+			let tx: TxLogIdentity = ser::deserialize_network_strict(
+				&mut value,
+				db.protocol_version(),
+				db.get_context_id(),
+				true,
+			)?;
+			Ok((key.to_vec(), tx))
+		})?;
+		for row in rows {
+			let (primary, tx) = row?;
+			check_tx_log_key(&primary, &tx.parent_key_id, tx.id)?;
+			if let Some(id) = tx.tx_slate_id {
+				let key = tx_uuid_index_key(&id, &primary);
+				if build {
+					missing.insert(key);
+				} else {
+					if !db.exists(&key)? {
+						return Err(Error::Backend(format!(
+							"Missing UUID mapping for transaction {} in account {}",
+							tx.id, tx.parent_key_id
+						)));
+					}
+					expected = expected.checked_add(1).ok_or_else(|| {
+						Error::DataOverflow("Transaction UUID index size overflow".into())
+					})?;
+				}
+			}
+		}
+	}
+
+	if !build {
+		// Every expected key above includes its unique primary key. Once all
+		// are present, any extra row is stale, even for a shared self-send UUID.
+		for row in db.iter(&[TX_UUID_PREFIX], |_, value| Ok(value.is_empty()))? {
+			if !row? {
+				return Err(Error::Backend("Nonempty transaction UUID index value".into()));
+			}
+			expected = expected.checked_sub(1).ok_or_else(|| {
+				Error::Backend("Unexpected transaction UUID index entry".into())
+			})?;
+		}
+		if expected != 0 {
+			return Err(Error::Backend("Incomplete transaction UUID index".into()));
+		}
+		return Ok(());
+	}
+
+	// Only an unmarked legacy wallet may build the index. Commit the
+	// mappings and migration flag together so an interrupted build rolls back.
+	let mut stale = Vec::new();
+	for row in db.iter(&[TX_UUID_PREFIX], |key, value| {
+		Ok((key.to_vec(), value.is_empty()))
+	})? {
+		let (key, empty) = row?;
+		if !empty || !missing.remove(&key) {
+			stale.push(key);
+		}
+	}
+	for key in stale {
+		db.delete(&key)?;
+	}
+	for key in missing {
+		db.put(&key, &[])?;
+	}
+	db.put_ser(&flag, &FLAG_TX_UUID_INDEX_MIGRATED)?;
+	Ok(())
+}
+
+/// Probe the index and the private contexts in the same snapshot. An invoice
+/// payer can have a persisted context before it locks inputs and creates a log.
+fn is_slate_id_used(db: &mwc_store::Batch<'_>, slate_id: &Uuid) -> Result<bool, Error> {
+	for prefix in [TX_UUID_PREFIX, PRIVATE_TX_CONTEXT_PREFIX] {
+		let key = to_key(prefix, slate_id.as_bytes());
+		if db.iter(&key, |_, _| Ok(()))?.next().transpose()?.is_some() {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// Resolve an account and ID in one snapshot. Updates use the existing key,
+/// and new entries start in the active log.
+fn lookup_tx_log_by_id<T: NetworkReadable>(
+	db: &mwc_store::Batch<'_>,
+	parent: &Identifier,
+	id: u32,
+) -> Result<(Vec<u8>, Option<T>), Error> {
+	let mut key = to_key_u64(TX_LOG_ENTRY_PREFIX, parent.to_bytes(), u64::from(id))?;
+	if let Some(tx) = db.get_ser(&key)? {
+		return Ok((key, Some(tx)));
+	}
+	key[0] = TX_ARCHIVE_LOG_ENTRY_PREFIX;
+	let tx = db.get_ser(&key)?;
+	if tx.is_none() {
+		key[0] = TX_LOG_ENTRY_PREFIX;
+	}
+	Ok((key, tx))
+}
+
+/// Resolve a wallet-wide UUID and its primary records in one snapshot, including
+/// uncommitted writes when checking a deferred receive.
+fn lookup_tx_logs_by_slate_id(
+	db: &mwc_store::Batch<'_>,
+	slate_id: &Uuid,
+) -> Result<Vec<TxLogEntry>, Error> {
+	let prefix = to_key(TX_UUID_PREFIX, slate_id.as_bytes());
+	let mut entries = Vec::new();
+	let rows = db.iter(&prefix, |key, value| {
+		Ok((key[prefix.len()..].to_vec(), value.is_empty()))
+	})?;
+	for row in rows {
+		let (primary, empty) = row?;
+		if !empty
+			|| !matches!(
+				primary.as_slice(),
+				[TX_LOG_ENTRY_PREFIX | TX_ARCHIVE_LOG_ENTRY_PREFIX, b':', ..]
+			) {
+			return Err(Error::Backend(
+				"Invalid transaction UUID index entry".into(),
+			));
+		}
+		let tx: TxLogEntry = db.get_ser(&primary)?.ok_or_else(|| {
+			Error::Backend("Transaction UUID index points to a missing entry".into())
+		})?;
+		check_tx_log_key(&primary, &tx.parent_key_id, tx.id)?;
+		if tx.tx_slate_id.as_ref() != Some(slate_id) {
+			return Err(Error::Backend("Inconsistent transaction UUID index".into()));
+		}
+		entries.push(tx);
+	}
+	// Keep both sides of a self-send in the same order when either is archived.
+	entries.sort_unstable_by_key(|tx| (tx.parent_key_id.to_bytes(), tx.id));
+	Ok(entries)
+}
+
+// s: || raw input commitment || account || big-endian transaction id. Value is empty.
+// Omit the active/archive prefix so moving a log never changes the mapping.
+// A recorded spend attempt survives cancellation and reorgs.
+const TX_REF_LEN: usize = IDENTIFIER_SIZE + std::mem::size_of::<u64>();
+
+fn tx_ref(parent: &Identifier, id: u32) -> [u8; TX_REF_LEN] {
+	let mut reference = [0u8; TX_REF_LEN];
+	reference[..IDENTIFIER_SIZE].copy_from_slice(&parent.to_bytes());
+	reference[IDENTIFIER_SIZE..].copy_from_slice(&u64::from(id).to_be_bytes());
+	reference
+}
+
+fn spend_index_key(input: &Commitment, tx_ref: &[u8; TX_REF_LEN]) -> Vec<u8> {
+	let mut key = Vec::with_capacity(2 + PEDERSEN_COMMITMENT_SIZE + TX_REF_LEN);
+	key.extend_from_slice(&[SPEND_INDEX_PREFIX, b':']);
+	key.extend_from_slice(input.as_ref());
+	key.extend_from_slice(tx_ref);
+	key
+}
+
+fn record_spends(db: &mwc_store::Batch<'_>, tx: &TxLogEntry) -> Result<(), Error> {
+	if tx.tx_type.is_send() && !tx.input_commits.is_empty() {
+		let reference = tx_ref(&tx.parent_key_id, tx.id);
+		for input in &tx.input_commits {
+			db.put_if_absent(&spend_index_key(input, &reference), &[])?;
+		}
+	}
+	Ok(())
+}
+
+// Check the stored key and value without decoding transaction logs or files.
+fn spend_reference(key: &[u8], value: &[u8]) -> Result<(Identifier, u32), mwc_store::Error> {
+	use mwc_store::Error::OtherErr;
+	let [SPEND_INDEX_PREFIX, b':', bytes @ ..] = key else {
+		return Err(OtherErr("Malformed spend index prefix".into()));
+	};
+	if bytes.len() != PEDERSEN_COMMITMENT_SIZE + TX_REF_LEN || !value.is_empty() {
+		return Err(OtherErr("Malformed spend index entry".into()));
+	}
+	let (input, tx_ref) = bytes.split_at(PEDERSEN_COMMITMENT_SIZE);
+	if !matches!(input[0], 8 | 9) || input[1..].iter().all(|byte| *byte == 0) {
+		return Err(OtherErr("Invalid input encoding".into()));
+	}
+	let (parent, id) = tx_ref.split_at(IDENTIFIER_SIZE);
+	let parent = Identifier::from_bytes(parent).map_err(|e| OtherErr(e.to_string()))?;
+	parent.to_path().map_err(|e| OtherErr(e.to_string()))?;
+	let id = u64::from_be_bytes(
+		id.try_into()
+			.map_err(|_| OtherErr("Invalid transaction id".into()))?,
+	);
+	Ok((
+		parent,
+		u32::try_from(id).map_err(|_| OtherErr("Transaction id overflow".into()))?,
+	))
+}
+
+// Migration and normal writes use the same send log inputs.
+fn migrate_spend_index(db: &mwc_store::Batch<'_>) -> Result<(), Error> {
+	let protocol_version = db.protocol_version();
+	let context_id = db.get_context_id();
+	for namespace in [TX_LOG_ENTRY_PREFIX, TX_ARCHIVE_LOG_ENTRY_PREFIX] {
+		let rows = db.iter(&[namespace], |_, mut value| {
+			ser::deserialize_network_strict(&mut value, protocol_version, context_id, true)
+				.map_err(mwc_store::Error::from)
+		})?;
+		for row in rows {
+			record_spends(db, &row?)?;
+		}
+	}
+	Ok(())
+}
+
+fn initialize_spend_index(db: &mwc_store::Batch<'_>) -> Result<(), Error> {
+	let flag = u64_to_key(FLAGS, FLAG_SPEND_INDEX_MIGRATED)?;
+	match db.get_ser::<u64>(&flag)? {
+		None => {
+			migrate_spend_index(db)?;
+			db.put_ser(&flag, &FLAG_SPEND_INDEX_MIGRATED)?;
+		}
+		Some(FLAG_SPEND_INDEX_MIGRATED) => {}
+		Some(_) => return Err(Error::SpendIndex("Invalid migration flag".into())),
+	}
+
+	// This checks the format of existing rows. Detecting omitted inputs
+	// would require comparing against transaction history again.
+	for row in db.iter(&[SPEND_INDEX_PREFIX], spend_reference)? {
+		row?;
+	}
+	Ok(())
+}
+
+/// Update one primary record and its mapping, including changes to or from
+/// a missing UUID. Return whether the primary record previously existed.
+fn replace_tx_log_entry(
+	db: &mwc_store::Batch<'_>,
+	primary: &[u8],
+	previous: Option<TxLogIdentity>,
+	entry: Option<&TxLogEntry>,
+) -> Result<bool, Error> {
+	if let Some(old) = &previous {
+		check_tx_log_key(primary, &old.parent_key_id, old.id)?;
+	}
+	let old_id = previous.as_ref().and_then(|tx| tx.tx_slate_id);
+	let new_id = entry.and_then(|tx| tx.tx_slate_id);
+	if let Some(tx) = entry {
+		check_tx_log_key(primary, &tx.parent_key_id, tx.id)?;
+		record_spends(db, tx)?;
+		db.put_ser(primary, tx)?;
+	} else if previous.is_some() {
+		db.delete(primary)?;
+	}
+	if old_id != new_id {
+		if let Some(id) = old_id {
+			db.delete(&tx_uuid_index_key(&id, primary))?;
+		}
+		if let Some(id) = new_id {
+			db.put(&tx_uuid_index_key(&id, primary), &[])?;
+		}
+	}
+	Ok(previous.is_some())
+}
+
 /// Read a hex-encoded wallet transaction, including legacy protocol versions.
 /// Preserve commitment-only inputs so spent transactions can be read offline.
 /// Callers exporting to TransactionV3 supply the mandatory legacy feature field.
@@ -577,10 +890,40 @@ where
 			&mut default_account.label.as_bytes().to_vec(),
 		);
 
-		{
+		let initialize = || -> Result<(), Error> {
 			let batch = store.batch_write()?;
 			batch.put_ser(&acct_key, &default_account)?;
+			initialize_tx_uuid_index(&batch).map_err(|e| match e {
+				Error::DatabaseMapFull => e,
+				_ => Error::TransactionIndex(e.to_string()),
+			})?;
+			initialize_spend_index(&batch).map_err(|e| match e {
+				Error::DatabaseMapFull | Error::SpendIndex(_) => e,
+				_ => Error::SpendIndex(e.to_string()),
+			})?;
 			batch.commit()?;
+			Ok(())
+		};
+		match initialize() {
+			// A large legacy archive can need more space than a normal write.
+			// Drop the failed transaction before remapping, then retry once.
+			//
+			// do_resize() measures committed usage after rollback, excluding the
+			// failed migration's allocations. Once the map is at least one allocation
+			// chunk, it may leave capacity unchanged when usage is <=65%. This alone
+			// does not establish a recovery defect: MAP_FULL in that state requires
+			// the migration to exhaust at least 35% remaining map headroom.
+			// These indexes are expected to need modest additional space, so one
+			// retry is intentional: exhaustion is expected at higher occupancy,
+			// where do_resize() grows the map to restore that headroom. No realistic
+			// case requiring repeated growth has been established for these indexes.
+			// Reassess this assumption if index size or migration allocations grow.
+			// Any error from the single retry is propagated to the caller.
+			Err(Error::DatabaseMapFull) => {
+				store.do_resize()?;
+				initialize()?;
+			}
+			result => result?,
 		}
 
 		TxProof::init_proof_backend(data_file_dir)?;
@@ -876,6 +1219,69 @@ where
 		self.iter_impl(TX_ARCHIVE_LOG_ENTRY_PREFIX)
 	}
 
+	fn is_slate_id_used(&self, slate_id: &Uuid) -> Result<bool, Error> {
+		is_slate_id_used(&self.db.batch_read()?, slate_id)
+	}
+
+	fn tx_log_by_slate_id(&self, slate_id: &Uuid) -> Result<Vec<TxLogEntry>, Error> {
+		lookup_tx_logs_by_slate_id(&self.db.batch_read()?, slate_id)
+	}
+
+	fn confirmed_spends(
+		&self,
+		candidates: &HashSet<Commitment>,
+		active_spend: &dyn Fn(&Identifier, u32, &Commitment) -> Option<bool>,
+	) -> Result<HashSet<Commitment>, Error> {
+		let db = self.db.batch_read()?;
+		let mut confirmed = HashSet::new();
+		for input in candidates {
+			let prefix = to_key(SPEND_INDEX_PREFIX, input);
+			let mut unresolved = false;
+			for row in db.iter(&prefix, spend_reference)? {
+				let (parent, id) = row?;
+				if let Some(spent) = active_spend(&parent, id, input) {
+					if spent {
+						confirmed.insert(*input);
+						break;
+					}
+					continue;
+				}
+				let (key, entry) = lookup_tx_log_by_id::<TxLogEntry>(&db, &parent, id)?;
+				let Some(tx) = entry else {
+					// An index match alone cannot establish a confirmed spend.
+					unresolved = true;
+					continue;
+				};
+				check_tx_log_key(&key, &tx.parent_key_id, tx.id)?;
+				if !tx.is_confirmed_spend() {
+					continue;
+				}
+				if tx.input_commits.contains(input) {
+					confirmed.insert(*input);
+					break;
+				}
+				unresolved = true;
+			}
+			if unresolved && !confirmed.contains(input) {
+				return Err(Error::SpendIndex(
+					"Cannot resolve historical spend for a live output".into(),
+				));
+			}
+		}
+		Ok(confirmed)
+	}
+
+	fn tx_log_by_id(&self, parent: &Identifier, id: u32) -> Result<Option<TxLogEntry>, Error> {
+		let (_, tx) = lookup_tx_log_by_id::<TxLogEntry>(&self.db.batch_read()?, parent, id)?;
+		if tx
+			.as_ref()
+			.is_some_and(|tx| tx.parent_key_id != *parent || tx.id != id)
+		{
+			return Err(Error::Backend("Inconsistent transaction log key".into()));
+		}
+		Ok(tx)
+	}
+
 	fn get_private_context(
 		&mut self,
 		secp: &Secp256k1,
@@ -939,9 +1345,13 @@ where
 		// `uuid` is an already-validated Slate UUID string, not a filename or path:
 		// every supported caller obtains it by formatting a typed `Uuid`.
 		let filename = format!("{}.mwctx", uuid);
-		let path = path::Path::new(&self.data_file_dir)
-			.join(TX_SAVE_DIR)
-			.join(&filename);
+		let root = Path::new(&self.data_file_dir);
+		let mut path = root.join(TX_SAVE_DIR).join(&filename);
+		// A reopened transaction can still have its file in the archive.
+		let archived = root.join(TX_ARCHIVE_DIR).join(&filename);
+		if archived.try_exists()? && !path.try_exists()? {
+			path = archived;
+		}
 		let tx_hex =
 			ser::serialize_network_vec(self.context_id, tx, STORED_TX_PROTOCOL_VERSION, true)?
 				.to_hex();
@@ -979,39 +1389,22 @@ where
 		)?))
 	}
 
-	// mwc need to suport extentions mwctx and grintx because 2.4 version has grintx, 3.0 mwctx
-	fn get_stored_tx_by_uuid(&self, uuid: &str, archived: bool) -> Result<Transaction, Error> {
-		let get_stored_tx_by_uuid_ext =
-			|uuid: &str, extention: &str| -> Result<Transaction, Error> {
-				let filename = format!("{}.{}", uuid, extention);
-				let filename = checked_stored_tx_filename(&filename)?;
-
-				let dir = if archived {
-					TX_ARCHIVE_DIR
-				} else {
-					TX_SAVE_DIR
-				};
-
-				let path = path::Path::new(&self.data_file_dir)
-					.join(dir)
-					.join(filename);
-
-				let tx_file = match File::open(&path) {
-					Ok(f) => f,
-					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-						return Err(Error::TransactionNotFound(path.display().to_string()));
-					}
+	fn get_stored_tx_by_uuid(&self, uuid: &str) -> Result<Transaction, Error> {
+		// Older wallets used .grintx. Only a missing file permits trying
+		// another location or format. Preserve I/O and decoding errors.
+		for extension in ["mwctx", "grintx"] {
+			let filename = format!("{}.{}", uuid, extension);
+			let filename = checked_stored_tx_filename(&filename)?;
+			for dir in [TX_SAVE_DIR, TX_ARCHIVE_DIR] {
+				let path = Path::new(&self.data_file_dir).join(dir).join(filename);
+				match File::open(path) {
+					Ok(file) => return read_stored_tx(file, self.context_id),
+					Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
 					Err(e) => return Err(e.into()),
-				};
-				read_stored_tx(tx_file, self.context_id)
-			};
-
-		// Falling back to the other extension only makes sense when the first
-		// file is absent; a real read or decode failure must not be masked.
-		match get_stored_tx_by_uuid_ext(uuid, "mwctx") {
-			Err(Error::TransactionNotFound(_)) => get_stored_tx_by_uuid_ext(uuid, "grintx"),
-			res => res,
+				}
+			}
 		}
+		Err(Error::TransactionNotFound(uuid.to_string()))
 	}
 
 	fn load_stored_tx(&self, path: &str) -> Result<Transaction, Error> {
@@ -1502,6 +1895,22 @@ where
 		self.iter_impl(TX_ARCHIVE_LOG_ENTRY_PREFIX)
 	}
 
+	fn is_slate_id_used(&self, slate_id: &Uuid) -> Result<bool, Error> {
+		let db = self.db.borrow();
+		let db = db
+			.as_ref()
+			.ok_or(Error::Backend("db is not initialized".into()))?;
+		is_slate_id_used(db, slate_id)
+	}
+
+	fn tx_log_by_slate_id(&self, slate_id: &Uuid) -> Result<Vec<TxLogEntry>, Error> {
+		let db = self.db.borrow();
+		let db = db
+			.as_ref()
+			.ok_or(Error::Backend("db is not initialized".into()))?;
+		lookup_tx_logs_by_slate_id(db, slate_id)
+	}
+
 	/// Move transaction into archive
 	fn archive_transaction(&mut self, tx: &TxLogEntry) -> Result<(), Error> {
 		let mut tx_log_key = to_key_u64(
@@ -1515,10 +1924,14 @@ where
 			.as_ref()
 			.ok_or(Error::Backend("db is not initialized".into()))?;
 
-		db.delete(&tx_log_key)?;
+		if !replace_tx_log_entry(db, &tx_log_key, db.get_ser(&tx_log_key)?, None)? {
+			return Err(Error::Backend(
+				"Active transaction log entry not found".into(),
+			));
+		}
 
 		tx_log_key[0] = TX_ARCHIVE_LOG_ENTRY_PREFIX;
-		db.put_ser(&tx_log_key, &tx)?;
+		replace_tx_log_entry(db, &tx_log_key, db.get_ser(&tx_log_key)?, Some(tx))?;
 
 		if let Some(prepared) = self.store.prepare_mwctx_archive(tx)? {
 			let mut pending = self.pending_tx_archives.borrow_mut();
@@ -1783,53 +2196,37 @@ where
 		tx_in: TxLogEntry,
 		parent_id: &Identifier,
 	) -> Result<(), Error> {
-		let tx_log_key = to_key_u64(
-			TX_LOG_ENTRY_PREFIX,
-			&mut parent_id.to_bytes().to_vec(),
-			u64::from(tx_in.id),
-		)?;
-		self.db
-			.borrow()
-			.as_ref()
-			.ok_or(Error::Backend("db is not initialized".into()))?
-			.put_ser(&tx_log_key, &tx_in)?;
-		Ok(())
-	}
-
-	fn delete_tx_log_entry(&mut self, tx_id: u32, parent_id: &Identifier) -> Result<(), Error> {
-		let active_tx_log_key = to_key_u64(
-			TX_LOG_ENTRY_PREFIX,
-			&mut parent_id.to_bytes().to_vec(),
-			u64::from(tx_id),
-		)?;
-		let archived_tx_log_key = to_key_u64(
-			TX_ARCHIVE_LOG_ENTRY_PREFIX,
-			&mut parent_id.to_bytes().to_vec(),
-			u64::from(tx_id),
-		)?;
-
 		let db = self.db.borrow();
 		let db = db
 			.as_ref()
 			.ok_or(Error::Backend("db is not initialized".into()))?;
-
-		// A transaction can reside in either namespace, so absence from one is
-		// expected. Preserve the original strict behavior when it is absent from
-		// both, but never hide a substantive database error.
-		let active_not_found = match db.delete(&active_tx_log_key) {
-			Ok(()) => None,
-			Err(e) if e.store_error_is_not_found() => Some(e),
-			Err(e) => return Err(e.into()),
-		};
-
-		match db.delete(&archived_tx_log_key) {
-			Ok(()) => Ok(()),
-			Err(e) if !e.store_error_is_not_found() => Err(e.into()),
-			Err(_) => match active_not_found {
-				Some(e) => Err(e.into()),
-				None => Ok(()),
-			},
+		let (mut key, mut previous) =
+			lookup_tx_log_by_id::<TxLogIdentity>(db, parent_id, tx_in.id)?;
+		// Reopening a transaction must also return it to the scan. Move the
+		// primary record and its UUID mapping in the same write transaction.
+		if key[0] == TX_ARCHIVE_LOG_ENTRY_PREFIX && tx_in.is_pending() {
+			replace_tx_log_entry(db, &key, previous.take(), None)?;
+			key[0] = TX_LOG_ENTRY_PREFIX;
 		}
+		replace_tx_log_entry(db, &key, previous, Some(&tx_in))?;
+		Ok(())
+	}
+
+	fn delete_tx_log_entry(&mut self, tx_id: u32, parent_id: &Identifier) -> Result<(), Error> {
+		let db = self.db.borrow();
+		let db = db
+			.as_ref()
+			.ok_or(Error::Backend("db is not initialized".into()))?;
+		let mut key = to_key_u64(TX_LOG_ENTRY_PREFIX, parent_id.to_bytes(), u64::from(tx_id))?;
+		let mut deleted = false;
+		for prefix in [TX_LOG_ENTRY_PREFIX, TX_ARCHIVE_LOG_ENTRY_PREFIX] {
+			key[0] = prefix;
+			deleted |= replace_tx_log_entry(db, &key, db.get_ser(&key)?, None)?;
+		}
+		if !deleted {
+			return Err(Error::Backend("Transaction log entry not found".into()));
+		}
+		Ok(())
 	}
 
 	fn rename_acct_path(
@@ -1919,15 +2316,14 @@ where
 		})?;
 		let ctx_key = to_key_u64(PRIVATE_TX_CONTEXT_PREFIX, slate_id, participant_id)?;
 		let xor_keys = private_ctx_xor_keys(secp, self.keychain()?, slate_id, participant_id)?;
-
+		let db = self.db.borrow();
+		let db = db
+			.as_ref()
+			.ok_or(Error::Backend("db is not initialized".into()))?;
 		let mut s_ctx = ctx.clone();
 		xor_private_context_secret_fields(&mut s_ctx, &xor_keys);
 
-		self.db
-			.borrow()
-			.as_ref()
-			.ok_or(Error::Backend("db is not initialized".into()))?
-			.put_ser(&ctx_key, &s_ctx)?;
+		db.put_ser(&ctx_key, &s_ctx)?;
 		Ok(())
 	}
 
@@ -2039,10 +2435,14 @@ mod swap_recovery_tests;
 mod retrieve_outputs_tests;
 
 #[cfg(test)]
+#[path = "tx_log_index_tests.rs"]
+mod tx_log_index_tests;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::node_clients::HTTPNodeClient;
-	use mwc_wallet_libwallet::types::FLAG_PRIVATE_CONTEXT_MASKS_PARTICIPANT;
+	use mwc_wallet_libwallet::types::{FLAG_PRIVATE_CONTEXT_MASKS_PARTICIPANT, TxSession};
 	use mwc_wallet_libwallet::{OutputStatus, StoredTxLocator, TxLogEntryType};
 	use mwc_wallet_util::mwc_core::global;
 	use mwc_wallet_util::mwc_crates::secp::ContextFlag;
@@ -2243,7 +2643,7 @@ mod tests {
 		assert!(archive_path.try_exists()?);
 		assert_eq!(wallet.tx_log_iter()?.count(), 0);
 		assert_eq!(wallet.tx_log_archive_iter()?.count(), 1);
-		let loaded = wallet.get_stored_tx_by_uuid(&tx_uuid, true)?;
+		let loaded = wallet.get_stored_tx_by_uuid(&tx_uuid)?;
 		assert!(loaded.eq_by_hash(0, &Transaction::empty())?);
 		Ok(())
 	}
@@ -2274,6 +2674,95 @@ mod tests {
 	}
 
 	#[test]
+	fn tx_log_by_id_preserves_account_scope_across_both_logs() -> Result<(), Error> {
+		let directory = TestWalletDir::new()?;
+		let mut wallet = test_wallet(&directory)?;
+		let parent = wallet.parent_key_id();
+		let other = ExtKeychain::derive_key_id(2, 1, 0, 0, 0)?;
+		let sent = TxLogEntry::new(parent.clone(), TxLogEntryType::TxSent, 7);
+		let received = TxLogEntry::new(other.clone(), TxLogEntryType::TxReceived, 7);
+		{
+			let mut batch = wallet.batch_no_mask()?;
+			batch.save_tx_log_entry(sent, &parent)?;
+			batch.save_tx_log_entry(received.clone(), &other)?;
+			batch.archive_transaction(&received)?;
+			batch.commit()?;
+		}
+		assert_eq!(
+			wallet.tx_log_by_id(&parent, 7)?.unwrap().tx_type,
+			TxLogEntryType::TxSent
+		);
+		assert!(wallet.tx_log_by_id(&parent, 8)?.is_none());
+		assert_eq!(
+			wallet.tx_log_by_id(&other, 7)?.unwrap().tx_type,
+			TxLogEntryType::TxReceived
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn deferred_send_rejects_a_receipt_saved_after_processing() -> Result<(), Error> {
+		let directory = TestWalletDir::new()?;
+		let mut wallet = test_wallet(&directory)?;
+		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let id = Uuid::new_v4();
+		let mut sent = TxLogEntry::new(wallet.parent_key_id(), TxLogEntryType::TxSent, 0);
+		sent.tx_slate_id = Some(id);
+		let mut session = TxSession::new();
+		session.set_tx_log_entry(sent);
+		let other = ExtKeychain::derive_key_id(2, 1, 0, 0, 0)?;
+		let mut receipt = TxLogEntry::new(other.clone(), TxLogEntryType::TxReceived, 7);
+		receipt.tx_slate_id = Some(id);
+		let mut batch = wallet.batch_no_mask()?;
+		batch.save_tx_log_entry(receipt, &other)?;
+		assert!(matches!(
+			session.save_tx_data_into_batch(&mut *batch, &secp, &id),
+			Err(Error::TransactionAlreadyReceived(_))
+		));
+		assert_eq!(batch.tx_log_by_slate_id(&id)?.len(), 1);
+		Ok(())
+	}
+
+	#[test]
+	fn deferred_receive_checks_pending_rows_and_rollback_across_accounts() -> Result<(), Error> {
+		let directory = TestWalletDir::new()?;
+		let mut wallet = test_wallet(&directory)?;
+		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let id = Uuid::new_v4();
+		let other = ExtKeychain::derive_key_id(2, 1, 0, 0, 0)?;
+		let mut existing = TxLogEntry::new(other.clone(), TxLogEntryType::TxReceived, 7);
+		existing.tx_slate_id = Some(id);
+		let mut pending = TxLogEntry::new(wallet.parent_key_id(), TxLogEntryType::TxReceived, 0);
+		pending.tx_slate_id = Some(id);
+		let mut session = TxSession::new();
+		session.set_tx_log_entry(pending);
+		{
+			let mut batch = wallet.batch_no_mask()?;
+			// A different session UUID must not select an unrelated index prefix.
+			assert!(matches!(
+				session.save_tx_data_into_batch(&mut *batch, &secp, &Uuid::new_v4()),
+				Err(Error::SlateValidation(_))
+			));
+			assert!(batch.tx_log_by_slate_id(&id)?.is_empty());
+			batch.save_tx_log_entry(existing.clone(), &other)?;
+			assert!(matches!(
+				session.save_tx_data_into_batch(&mut *batch, &secp, &id),
+				Err(Error::TransactionAlreadyReceived(_))
+			));
+			batch.archive_transaction(&existing)?;
+			assert!(matches!(
+				session.save_tx_data_into_batch(&mut *batch, &secp, &id),
+				Err(Error::TransactionAlreadyReceived(_))
+			));
+			// Roll back the conflicting receive.
+		}
+		let mut batch = wallet.batch_no_mask()?;
+		session.save_tx_data_into_batch(&mut *batch, &secp, &id)?;
+		batch.commit()?;
+		Ok(())
+	}
+
+	#[test]
 	fn tx_log_reads_legacy_zero_offsets_in_active_and_archived_records() -> Result<(), Error> {
 		use mwc_wallet_util::mwc_crates::serde_json::{self, Value};
 
@@ -2288,8 +2777,8 @@ mod tests {
 				let mut entry = TxLogEntry::new(parent.clone(), TxLogEntryType::TxReceived, id);
 				entry.tx_slate_id = Some(Uuid::new_v4());
 				entry.amount_credited = 42;
-				entry.kernel_excess = Some(secp.commit_value(1)?.try_into()?);
-				entry.output_commits = vec![secp.commit_value(2)?.try_into()?];
+				entry.kernel_excess = Some(secp.commit_value(1)?);
+				entry.output_commits = vec![secp.commit_value(2)?];
 				let mut legacy = serde_json::to_value(&entry).unwrap();
 				expected.push(legacy.clone());
 				legacy["kernel_offset"] = Value::String(
@@ -2924,6 +3413,14 @@ mod tests {
 				Error::StoredTransactionError("transaction was not loaded".to_owned())
 			})?;
 		assert!(loaded.eq_by_hash(0, &tx)?);
+		assert!(wallet.get_stored_tx_by_uuid(&tx_id)?.eq_by_hash(0, &tx)?);
+		wallet.store_tx(&tx_id, &tx)?;
+		assert!(!active_path.try_exists()?);
+		let legacy = archive_path.with_extension("grintx");
+		fs::rename(&archive_path, &legacy)?;
+		assert!(wallet.get_stored_tx_by_uuid(&tx_id)?.eq_by_hash(0, &tx)?);
+		fs::rename(&legacy, active_path.with_extension("grintx"))?;
+		assert!(wallet.get_stored_tx_by_uuid(&tx_id)?.eq_by_hash(0, &tx)?);
 		Ok(())
 	}
 
@@ -2964,12 +3461,10 @@ mod tests {
 		];
 
 		for uuid in invalid_uuids {
-			for archived in [false, true] {
-				assert!(matches!(
-					wallet.get_stored_tx_by_uuid(&uuid, archived),
-					Err(Error::StoredTransactionError(_))
-				));
-			}
+			assert!(matches!(
+				wallet.get_stored_tx_by_uuid(&uuid),
+				Err(Error::StoredTransactionError(_))
+			));
 		}
 		Ok(())
 	}
@@ -3101,6 +3596,10 @@ mod tests {
 		fs::copy(&active_path, &archive_path)?;
 		fs::write(&active_path, b"not valid transaction hex")?;
 
+		assert!(matches!(
+			wallet.get_stored_tx_by_uuid(&tx_id),
+			Err(Error::StoredTransactionError(_))
+		));
 		match wallet.get_stored_tx(&build_stored_tx_entry(filename)) {
 			Err(Error::StoredTransactionError(message)) => {
 				assert!(message.contains("decode"));

@@ -14,14 +14,15 @@
 
 //! Compatibility helpers for wallet output rangeproofs.
 
-use crate::Error;
 use crate::internal::keys;
+use crate::internal::scan::{is_scan_interrupted, NodeOutput};
+use crate::Error;
 use mwc_wallet_util::mwc_core::core::{Output, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::libtx::{build, proof};
 use mwc_wallet_util::mwc_crates::secp;
-use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen::RangeProof;
+use mwc_wallet_util::mwc_crates::secp::pedersen::ProofMessage;
+use mwc_wallet_util::mwc_crates::secp::Secp256k1;
 use mwc_wallet_util::mwc_keychain::zeroizing_blake2b::zeroizing_blake2b;
 use mwc_wallet_util::mwc_keychain::{Identifier, Keychain, SwitchCommitmentType};
 use std::convert::TryFrom;
@@ -62,91 +63,96 @@ where
 	})
 }
 
-/// Proof bytes and commitment verified together. Private fields ensure scan
-/// rewind helpers cannot accidentally bypass rangeproof validation.
-pub(crate) struct VerifiedOutputProof {
-	commit: ValidatedCommitment,
-	proof: RangeProof,
+/// A successful rewind, returned to the scanner only after proof verification.
+pub(super) struct RewoundOutput<'a> {
+	pub(super) output: &'a NodeOutput,
+	pub(super) value: u64,
+	message: ProofMessage,
 }
 
-impl VerifiedOutputProof {
-	/// Verify one bounded group before attempting ownership recovery.
-	pub(crate) fn verify_batch(
-		secp: &mut Secp256k1,
-		outputs: Vec<(ValidatedCommitment, RangeProof)>,
-	) -> Result<Vec<Self>, Error> {
-		if let Some((_, first)) = outputs.first() {
-			let proof_len = first.len()?;
-			if outputs
-				.iter()
-				.all(|(_, proof)| proof.len() == Ok(proof_len))
-			{
-				secp.verify_bullet_proof_multi(
-					outputs
-						.iter()
-						.map(|(commit, _)| commit.commitment())
-						.collect(),
-					outputs.iter().map(|(_, proof)| *proof).collect(),
-					None,
-				)?;
-			} else {
-				// Preserve the single-proof decoder's accepted formats when a
-				// page contains different proof lengths.
-				for (commit, proof) in &outputs {
-					proof::verify(secp, commit.commitment(), *proof, None)
-						.map_err(mwc_wallet_util::mwc_core::libtx::Error::from)?;
-				}
-			}
-		}
-		Ok(outputs
-			.into_iter()
-			.map(|(commit, proof)| Self { commit, proof })
-			.collect())
-	}
+pub(super) fn rewind_wallet_batch<'a, B: proof::ProofBuild>(
+	secp: &mut Secp256k1,
+	context_id: u32,
+	outputs: &'a [NodeOutput],
+	builder: &B,
+) -> Result<Vec<RewoundOutput<'a>>, Error> {
+	rewind_and_verify(secp, context_id, outputs, |secp, commit| {
+		Ok(builder.rewind_nonce(secp, commit.as_ref())?)
+	})
+}
 
-	/// Recover a view-only amount after validating the proof and commitment.
-	pub(crate) fn rewind_value(
-		&self,
-		secp: &Secp256k1,
-		rewind_hash: &[u8; 32],
-	) -> Result<Option<u64>, Error> {
-		// A successful rewind proves only that this proof used the supplied
-		// viewing credential. Anyone with that credential can create unrelated
-		// valid outputs that match it; this does not prove spend ownership.
-		let rewind_nonce = zeroizing_blake2b(32, self.commit.as_bytes(), rewind_hash);
-		let nonce = SecretKey::from_slice(secp, rewind_nonce.as_slice())
-			.map_err(|e| Error::Nonce(format!("Unable to create nonce: {}", e)))?;
-		match secp.rewind_bullet_proof(self.commit.commitment(), nonce, None, None, self.proof) {
-			Ok(info) => Ok(Some(info.value)),
-			Err(secp::Error::InvalidRangeProof) => Ok(None),
-			Err(e) => Err(mwc_wallet_util::mwc_core::libtx::Error::from(e).into()),
-		}
-	}
+/// A match with a shared viewing credential does not establish spend ownership.
+pub(super) fn rewind_view_batch<'a>(
+	secp: &mut Secp256k1,
+	context_id: u32,
+	outputs: &'a [NodeOutput],
+	rewind_hash: &[u8; 32],
+) -> Result<Vec<RewoundOutput<'a>>, Error> {
+	rewind_and_verify(secp, context_id, outputs, |secp, commit| {
+		let rewind_nonce = zeroizing_blake2b(32, commit.as_bytes(), rewind_hash);
+		SecretKey::from_slice(secp, rewind_nonce.as_slice())
+			.map_err(|e| Error::Nonce(format!("Unable to create nonce: {}", e)))
+	})
+}
 
-	/// Recover the current format, including historical anti-replay height tags.
-	pub(crate) fn rewind_with_height<K: Keychain, B: proof::ProofBuild>(
-		&self,
-		secp: &mut Secp256k1,
-		keychain: &K,
-		builder: &B,
-	) -> Result<Option<(u64, Identifier, SwitchCommitmentType, u32)>, Error> {
-		let (commit, proof) = (self.commit.commitment(), self.proof);
-		let nonce = builder.rewind_nonce(secp, &commit).map_err(|e| {
-			mwc_wallet_util::mwc_core::libtx::Error::RangeProof(format!(
-				"Unable rewind for commit {:?}, {}",
-				commit, e
-			))
-		})?;
-		let info = match secp.rewind_bullet_proof(commit, nonce, None, None, proof) {
+fn rewind_and_verify<'a>(
+	secp: &mut Secp256k1,
+	context_id: u32,
+	outputs: &'a [NodeOutput],
+	rewind_nonce: impl Fn(&Secp256k1, &ValidatedCommitment) -> Result<SecretKey, Error>,
+) -> Result<Vec<RewoundOutput<'a>>, Error> {
+	// We trust the configured node to supply complete, valid chain data, so we
+	// can rewind first and verify only matches. A failed rewind cannot tell an
+	// unrelated output from a damaged proof. Verify every match before using
+	// its value or message, including in view-only scans.
+	let mut matches = Vec::new();
+	let mut commits = Vec::new();
+	let mut proofs = Vec::new();
+	for output in outputs {
+		if is_scan_interrupted(context_id) {
+			return Err(Error::Interrupted);
+		}
+		let (commit, rangeproof, ..) = output;
+		let raw = commit.commitment();
+		let standard = rangeproof.len()? == secp::constants::SINGLE_BULLET_PROOF_SIZE;
+		if !standard {
+			// Keep the single-proof decoder for nonstandard lengths. A truncated
+			// proof must fail validation before reaching the native rewind.
+			proof::verify(secp, raw, *rangeproof, None)?;
+		}
+		let nonce = rewind_nonce(secp, commit)?;
+		let info = match secp.rewind_bullet_proof(raw, nonce, None, None, *rangeproof) {
 			Ok(info) => info,
-			Err(secp::Error::InvalidRangeProof) => return Ok(None),
+			Err(secp::Error::InvalidRangeProof) => continue,
 			Err(e) => return Err(mwc_wallet_util::mwc_core::libtx::Error::from(e).into()),
 		};
+		if standard {
+			commits.push(raw);
+			proofs.push(*rangeproof);
+		}
+		matches.push(RewoundOutput {
+			output,
+			value: info.value,
+			message: info.message,
+		});
+	}
+	if !commits.is_empty() {
+		secp.verify_bullet_proof_multi(commits, proofs, None)?;
+	}
+	Ok(matches)
+}
 
+impl RewoundOutput<'_> {
+	/// Check ownership and recover historical anti-replay height tags.
+	pub(super) fn owned_output<K: Keychain>(
+		&self,
+		secp: &Secp256k1,
+		keychain: &K,
+	) -> Result<Option<(u64, Identifier, SwitchCommitmentType, u32)>, Error> {
 		// The rewind nonce is a shareable viewing credential, so a successful
 		// rewind alone does not establish wallet ownership. Treat all decoded
 		// metadata failures as an unowned output rather than aborting the scan.
-		let message = info.message;
+		let message = &self.message;
 		if message.len() != PROOF_MESSAGE_SIZE {
 			return Ok(None);
 		}
@@ -185,12 +191,12 @@ impl VerifiedOutputProof {
 		};
 		// Matching the decoded metadata back to the commitment is the ownership
 		// check. A mismatch is an ordinary unowned output, not a wallet failure.
-		let expected_commit = keychain.commit(secp, info.value, &key_id, switch)?;
-		if commit != expected_commit {
+		let expected_commit = keychain.commit(secp, self.value, &key_id, switch)?;
+		if self.output.0.as_ref() != &expected_commit {
 			return Ok(None);
 		}
 
-		Ok(Some((info.value, key_id, switch, built_height)))
+		Ok(Some((self.value, key_id, switch, built_height)))
 	}
 }
 
@@ -200,10 +206,14 @@ fn rewind_with_height<K: Keychain, B: proof::ProofBuild>(
 	keychain: &K,
 	builder: &B,
 	commit: secp::pedersen::Commitment,
-	proof: RangeProof,
+	proof: secp::pedersen::RangeProof,
 ) -> Result<Option<(u64, Identifier, SwitchCommitmentType, u32)>, Error> {
-	let verified = VerifiedOutputProof::verify_batch(secp, vec![(commit.try_into()?, proof)])?;
-	verified[0].rewind_with_height(secp, keychain, builder)
+	let outputs = [(commit.try_into()?, proof, false, 0, 0)];
+	let matches = rewind_wallet_batch(secp, 0, &outputs, builder)?;
+	match matches.first() {
+		Some(candidate) => candidate.owned_output(secp, keychain),
+		None => Ok(None),
+	}
 }
 
 #[cfg(test)]
@@ -212,7 +222,6 @@ mod tests {
 	#[cfg(feature = "swaps")]
 	use mwc_wallet_util::mwc_core::core::OutputFeatures;
 	use mwc_wallet_util::mwc_core::libtx::proof::ProofBuild;
-	use mwc_wallet_util::mwc_crates::secp::pedersen::ProofMessage;
 	use mwc_wallet_util::mwc_crates::secp::ContextFlag;
 	use mwc_wallet_util::mwc_keychain::ExtKeychain;
 

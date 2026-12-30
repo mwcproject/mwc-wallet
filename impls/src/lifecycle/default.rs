@@ -332,6 +332,7 @@ where
 		})?;
 		let mut wallet: LMDBBackend<'a, C, K> =
 			match LMDBBackend::new(self.context_id, &data_dir_name, self.node_client.clone()) {
+				Err(e @ (Error::TransactionIndex(_) | Error::SpendIndex(_))) => return Err(e),
 				Err(e) => {
 					let msg = format!("Error opening wallet: {}, Data Dir: {}", e, &data_dir_name);
 					return Err(Error::Lifecycle(msg));

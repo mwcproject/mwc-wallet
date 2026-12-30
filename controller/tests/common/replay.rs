@@ -389,7 +389,8 @@ pub fn build_replay(
 			let (_, _, txs) = api.retrieve_txs(m, false, None, None, None, None)?;
 			assert!(
 				txs.iter().any(|t| t.tx_type == TxLogEntryType::TxSent
-					&& t.confirmed && t.input_commits.contains(&replayed_commit)),
+					&& t.confirmed
+					&& t.input_commits.contains(replayed_commit.as_ref())),
 				"victim history must record a confirmed transaction consuming the replayed output"
 			);
 			Ok(())
@@ -574,7 +575,7 @@ pub fn assert_defensive_self_spend_is_created_once(
 				.iter()
 				.filter(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
-						&& tx.input_commits.contains(&fixture.replayed_commit)
+						&& tx.input_commits.contains(fixture.replayed_commit.as_ref())
 				})
 				.collect();
 			assert_eq!(
@@ -644,7 +645,7 @@ pub fn assert_defensive_self_spend_is_created_once(
 				.iter()
 				.filter(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
-						&& tx.input_commits.contains(&fixture.replayed_commit)
+						&& tx.input_commits.contains(fixture.replayed_commit.as_ref())
 				})
 				.collect();
 			assert_eq!(
@@ -725,8 +726,9 @@ pub fn assert_cancelled_defensive_self_spend_is_recreated(
 				.iter()
 				.find(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
-						&& !tx.confirmed && !tx.is_cancelled_reverted()
-						&& tx.input_commits.contains(&fixture.replayed_commit)
+						&& !tx.confirmed
+						&& !tx.is_cancelled_reverted()
+						&& tx.input_commits.contains(fixture.replayed_commit.as_ref())
 				})
 				.expect("the original defensive sender record must be active");
 			Ok(sender
@@ -789,7 +791,7 @@ pub fn assert_cancelled_defensive_self_spend_is_recreated(
 				.iter()
 				.find(|tx| {
 					tx.tx_slate_id == Some(original_slate_id)
-						&& tx.input_commits.contains(&fixture.replayed_commit)
+						&& tx.input_commits.contains(fixture.replayed_commit.as_ref())
 				})
 				.expect("the cancelled defensive sender record must remain visible");
 			assert!(original.is_cancelled_reverted());
@@ -798,8 +800,9 @@ pub fn assert_cancelled_defensive_self_spend_is_recreated(
 				.iter()
 				.filter(|tx| {
 					tx.tx_type == TxLogEntryType::TxSent
-						&& !tx.confirmed && !tx.is_cancelled_reverted()
-						&& tx.input_commits.contains(&fixture.replayed_commit)
+						&& !tx.confirmed
+						&& !tx.is_cancelled_reverted()
+						&& tx.input_commits.contains(fixture.replayed_commit.as_ref())
 				})
 				.collect();
 			assert_eq!(
@@ -946,10 +949,9 @@ pub fn assert_defensive_self_spend_lifecycle(
 			let (_, _, txs) = api.retrieve_txs(m, false, None, None, None, None)?;
 			assert!(
 				txs.iter().any(|t| t.tx_type == TxLogEntryType::TxSent
-					&& t.confirmed && t
-					.input_commits
-					.contains(&fixture.replayed_commit)
-					&& t.kernel_excess.as_ref() == Some(defensive_kernel)),
+					&& t.confirmed
+					&& t.input_commits.contains(fixture.replayed_commit.as_ref())
+					&& t.kernel_excess.as_ref() == Some(defensive_kernel.as_ref())),
 				"a confirmed TxSent for the defensive self-spend must exist"
 			);
 			Ok(())

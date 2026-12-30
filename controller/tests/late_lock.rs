@@ -31,6 +31,7 @@ use mwc_wallet_util::mwc_core::consensus::calc_mwc_block_reward;
 use mwc_wallet_util::mwc_core::core::Transaction;
 use mwc_wallet_util::mwc_core::libtx::aggsig;
 use mwc_wallet_util::mwc_crates::blake2_rfc::blake2b::blake2b;
+use mwc_wallet_util::mwc_crates::chrono;
 use mwc_wallet_util::mwc_crates::secp::key::{PublicKey, SecretKey};
 use mwc_wallet_util::mwc_crates::secp::{self, ContextFlag, Secp256k1};
 use mwc_wallet_util::Mutex;
@@ -180,6 +181,23 @@ fn late_lock_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwallet::Error
 			slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			println!("S2 SLATE: {:?}", slate);
 
+			// The sender can wait longer than the archive cutoff before locking.
+			// A scan must preserve the original log entry and signing context.
+			let pending_id = {
+				wallet_inst!(wallet_mining, w);
+				let mut pending = w.tx_log_by_slate_id(&slate.id)?.pop().unwrap();
+				assert!(pending.input_commits.is_empty() && pending.output_commits.is_empty());
+				pending.creation_ts -= chrono::Duration::days(30);
+				let id = pending.id;
+				let parent = pending.parent_key_id.clone();
+				let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+				let mut batch = w.batch(&secp, m)?;
+				batch.save_tx_log_entry(pending, &parent)?;
+				batch.commit()?;
+				id
+			};
+			sender_api.scan(m, Some(1), None, false)?;
+
 			// Still all amount is spendable the same way
 			mwc_wallet_controller::controller::owner_single_use(
 				Some(wallet_mining.clone()),
@@ -202,6 +220,14 @@ fn late_lock_test_impl(test_dir: &str) -> Result<(), mwc_wallet_libwallet::Error
 			// as the outputs will only be locked during finalization
 
 			slate = sender_api.finalize_tx(m, None, &slate, true, None, None)?;
+			{
+				wallet_inst!(wallet_mining, w);
+				let entries = w.tx_log_by_slate_id(&slate.id)?;
+				assert_eq!(entries.len(), 1);
+				assert_eq!(entries[0].id, pending_id);
+				assert!(!entries[0].input_commits.is_empty());
+				assert!(w.tx_log_by_id(&w.parent_key_id(), pending_id)?.is_some());
+			}
 			println!("S3 SLATE: {:?}", slate);
 
 			// Now one input should be locked

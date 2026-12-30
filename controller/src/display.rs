@@ -257,10 +257,6 @@ where
 		Some(_) => "Yes".to_owned(),
 		None => "None".to_owned(),
 	};
-	let kernel_excess = match t.kernel_excess {
-		Some(e) => e.to_hex(),
-		None => "None".to_owned(),
-	};
 	let payment_proof = if has_proof(t)? {
 		"Yes".to_owned()
 	} else {
@@ -268,6 +264,10 @@ where
 	};
 
 	let row = if show_full_info {
+		let kernel_excess = match t.kernel_excess {
+			Some(e) => core::ValidatedCommitment::try_from(e)?.to_hex(),
+			None => "None".to_owned(),
+		};
 		if dark_background_color_scheme {
 			row![
 				bFC->id,

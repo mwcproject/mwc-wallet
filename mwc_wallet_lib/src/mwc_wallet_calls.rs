@@ -1001,10 +1001,8 @@ fn process_request(input: String) -> Result<Value, String> {
 			)
 			.map_err(|e| format!("Unable retrieve outputs, {}", e))?;
 
-			let txs: Vec<TxLogEntryAPI> = txs
-				.iter()
-				.map(|l| TxLogEntryAPI::from_txlogentry(l))
-				.collect();
+			let txs = TxLogEntryAPI::from_txlogentries(&txs)
+				.map_err(|e| format!("Unable to convert transaction history, {}", e))?;
 
 			let transactions = serde_json::to_value(&txs)
 				.map_err(|e| format!("Unable convert result into json, {}", e))?;
@@ -1043,7 +1041,8 @@ fn process_request(input: String) -> Result<Value, String> {
 			.map_err(|e| format!("Unable retrieve outputs, {}", e))?;
 
 			if let Some(tx) = txs.first() {
-				let tx = TxLogEntryAPI::from_txlogentry(tx);
+				let tx = TxLogEntryAPI::from_txlogentry(tx)
+					.map_err(|e| format!("Unable to convert transaction, {}", e))?;
 				let tx = serde_json::to_value(&tx)
 					.map_err(|e| format!("Unable convert result into json, {}", e))?;
 				tx

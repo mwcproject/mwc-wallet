@@ -31,7 +31,9 @@ pub enum Error {
 	DataOverflow(String),
 
 	/// Not enough funds
-	#[error("Not enough funds. Required: {needed_disp:?}, Available: {available_disp:?}")]
+	#[error(
+		"Not enough spendable funds. This payment requires {needed_disp} MWC including fees. Only {available_disp} MWC is available."
+	)]
 	NotEnoughFunds {
 		/// available funds
 		available: u64,
@@ -44,7 +46,9 @@ pub enum Error {
 	},
 
 	/// Too large slate
-	#[error("Slate inputs and outputs number is more then {0}. Please reduce number of outputs or reduce sending amount")]
+	#[error(
+		"A transaction can have at most {0} inputs and outputs combined. Reduce the amount or the number of outputs."
+	)]
 	TooLargeSlate(usize),
 
 	/// Fee error
@@ -90,6 +94,12 @@ pub enum Error {
 	/// Wallet backend error
 	#[error("Wallet store error, {0}")]
 	Backend(String),
+	/// The transaction UUID index could not be initialized or verified at startup.
+	#[error("Transaction UUID index check failed, {0}")]
+	TransactionIndex(String),
+	/// The append-only spend index could not be initialized or verified.
+	#[error("Transaction spend index check failed, {0}")]
+	SpendIndex(String),
 	/// LMDB exhausted the current map while staging an atomic write batch.
 	#[error("Wallet store error, LMDB error, MDB_MAP_FULL: Environment mapsize limit reached")]
 	DatabaseMapFull,

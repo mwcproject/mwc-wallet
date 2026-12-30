@@ -54,6 +54,28 @@ thread_local! {
 	static SLATE_COUNTER: Cell<u8> = const { Cell::new(0) };
 }
 
+/// Reject a UUID reserved by a private context alone. Return matching log
+/// entries so the caller can verify a self-transfer or a swap retry.
+pub(crate) fn check_slate_id_reservation<'a, T: ?Sized, C, K>(
+	wallet: &T,
+	slate_id: &Uuid,
+) -> Result<Vec<TxLogEntry>, Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	if !wallet.is_slate_id_used(slate_id)? {
+		return Ok(Vec::new());
+	}
+	let history = wallet.tx_log_by_slate_id(slate_id)?;
+	if history.is_empty() {
+		// UUID used in private context alone (is_slate_id_used was true)
+		return Err(Error::TransactionAlreadyReceived(slate_id.to_string()));
+	}
+	Ok(history)
+}
+
 /// Creates a new slate for a transaction, can be called by anyone involved in
 /// the transaction (sender(s), receiver(s))
 pub fn new_tx_slate<'a, T: ?Sized, C, K>(
@@ -150,8 +172,8 @@ pub fn estimate_send_tx<'a, T: ?Sized, C, K>(
 	num_change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
-	routputs: usize,                   // Number of resulting outputs. Normally it is 1
+	output_filter: Option<&selection::OutputFilter<'_>>,
+	routputs: usize, // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 ) -> Result<
@@ -189,7 +211,7 @@ where
 		num_change_outputs,
 		selection_strategy_is_use_all,
 		parent_key_id,
-		outputs,
+		output_filter,
 		routputs,
 		exclude_change_outputs,
 		change_output_minimum_confirmations,
@@ -217,8 +239,8 @@ pub(crate) fn add_inputs_to_slate_round_1<'a, T: ?Sized, C, K>(
 	message: Option<String>,
 	_is_initiator: bool,
 	#[cfg(feature = "test-support")] use_test_rng: bool,
-	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
-	routputs: usize,                   // Number of resulting outputs. Normally it is 1
+	output_filter: Option<&selection::OutputFilter<'_>>,
+	routputs: usize, // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	amount_includes_fee: bool,
@@ -254,7 +276,7 @@ where
 		use_test_rng,
 		#[cfg(feature = "test-support")]
 		_is_initiator,
-		outputs,  // outputs to include into the transaction
+		output_filter,
 		routputs, // Number of resulting outputs. Normally it is 1
 		exclude_change_outputs,
 		change_output_minimum_confirmations,
@@ -282,8 +304,7 @@ where
 }
 
 /// Validate the transaction elements available to the payer and its local
-/// participant record before producing a partial signature. Invoice processing
-/// supplies a completed validation slate when the local issuer context is known.
+/// participant record before producing a partial signature.
 pub(crate) fn validate_invoice_slate(
 	context_id: u32,
 	secp: &mut Secp256k1,
@@ -292,8 +313,7 @@ pub(crate) fn validate_invoice_slate(
 	compact_invoice_output_omitted: bool,
 	context: &Context,
 ) -> Result<(), Error> {
-	let local_public_blind = PublicKey::from_secret_key(secp, &context.sec_key)?;
-	let local_public_nonce = PublicKey::from_secret_key(secp, &context.sec_nonce)?;
+	let (local_public_blind, local_public_nonce) = context.get_public_keys(secp)?;
 	slate.validate_invoice_before_signing(
 		context_id,
 		secp,
@@ -377,7 +397,7 @@ where
 		)?;
 
 		// update excess in stored transaction
-		tx.kernel_excess = Some(slate.calc_excess(secp)?);
+		tx.kernel_excess = Some(slate.calc_excess(secp)?.commitment());
 
 		match tx_session {
 			Some(tx_ses) => {
@@ -402,7 +422,7 @@ pub fn create_late_lock_context<'a, T: ?Sized, C, K>(
 	slate: &mut Slate,
 	current_height: u64,
 	init_tx_args: &InitTxArgs,
-	permitted_outputs: &Option<HashSet<ValidatedCommitment>>,
+	output_filter: Option<&selection::OutputFilter<'_>>,
 	sanitized_message: Option<String>,
 	parent_key_id: &Identifier,
 	#[cfg(feature = "test-support")] use_test_rng: bool,
@@ -433,7 +453,7 @@ where
 		init_tx_args.num_change_outputs,
 		init_tx_args.selection_strategy_is_use_all,
 		&parent_key_id,
-		permitted_outputs,
+		output_filter,
 		1,
 		init_tx_args.exclude_change_outputs.clone().unwrap_or(false),
 		init_tx_args.minimum_confirmations_change_outputs,
@@ -501,23 +521,6 @@ where
 	Ok(context)
 }
 
-/// Select the exact private contribution used by the finalizer. Compact
-/// self-invoice flows retain the issuer's original keys separately; all other
-/// flows sign with the current context keys.
-fn finalizer_signing_keys<'a>(
-	slate: &Slate,
-	context: &'a Context,
-) -> (&'a SecretKey, &'a SecretKey) {
-	if slate.compact_slate
-		&& context.initial_sec_key != context.sec_key
-		&& context.initial_sec_nonce != context.sec_nonce
-	{
-		(&context.initial_sec_key, &context.initial_sec_nonce)
-	} else {
-		(&context.sec_key, &context.sec_nonce)
-	}
-}
-
 /// Calculate the persisted commitment for the exact aggregate signing
 /// request that `complete_tx` will use.
 pub(crate) fn finalizer_aggsig_challenge(
@@ -527,9 +530,7 @@ pub(crate) fn finalizer_aggsig_challenge(
 	participant_id: usize,
 	context: &Context,
 ) -> Result<[u8; 32], Error> {
-	let (sec_key, sec_nonce) = finalizer_signing_keys(slate, context);
-	let local_public_blind = PublicKey::from_secret_key(secp, sec_key)?;
-	let local_public_nonce = PublicKey::from_secret_key(secp, sec_nonce)?;
+	let (local_public_blind, local_public_nonce) = context.get_public_keys(secp)?;
 	slate.aggsig_challenge_hash(
 		context_id,
 		secp,
@@ -553,13 +554,7 @@ pub(crate) fn validate_finalization_request(
 	// Reject a malformed peer share before pinning an otherwise unused nonce.
 	slate.verify_part_sigs(context_id, secp)?;
 
-	let (local_public_blind, local_public_nonce) = {
-		let (sec_key, sec_nonce) = finalizer_signing_keys(slate, context);
-		(
-			PublicKey::from_secret_key(secp, sec_key)?,
-			PublicKey::from_secret_key(secp, sec_nonce)?,
-		)
-	};
+	let (local_public_blind, local_public_nonce) = context.get_public_keys(secp)?;
 	slate.validate_before_signing(
 		context_id,
 		secp,
@@ -610,13 +605,11 @@ where
 		}
 	}
 
-	let (sec_key, sec_nonce) = finalizer_signing_keys(slate, context);
-
 	slate.fill_round_2(
 		context_id,
 		secp,
-		sec_key,
-		sec_nonce,
+		&context.sec_key,
+		&context.sec_nonce,
 		participant_id,
 	)?;
 
@@ -687,32 +680,70 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let tx_id_string = if let Some(tx_id) = tx_id {
-		tx_id.to_string()
-	} else if let Some(tx_slate_id) = tx_slate_id {
-		tx_slate_id.to_string()
-	} else {
-		return Err(Error::TransactionCancellationError(
-			"Transaction is not defined. Please specify tx_id or tx_slate_id fields.",
-		));
-	};
-
-	// Cancellation deliberately searches only the active transaction-log namespace.
-	// Archive eligibility does not imply `confirmed`: an old unconfirmed/reverted
-	// entry can be archived after it has no cancellable live output or nonterminal
-	// input reservation left. At that point it is historical state; falling back to
-	// the archive here cannot release funds and would re-create a cancelled copy
-	// under the active prefix. Do not use `retrieve_txs`, whose history lookup falls
-	// back to `tx_log_archive_iter` when no active exact match exists.
-	let tx_vec = updater::retrieve_txs_from_active_log(
+	cancel_selected_tx(
 		wallet,
-		tx_id,
-		&tx_slate_id,
+		secp,
+		keychain_mask,
 		parent_key_id,
-		false,
-	)?;
+		tx_id,
+		tx_slate_id,
+		None,
+	)
+}
+
+/// For automatic cancellation, recheck expiry on the same rows used to unlock outputs.
+pub(super) fn cancel_selected_tx<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
+	secp: &Secp256k1,
+	keychain_mask: Option<&SecretKey>,
+	parent_key_id: Option<&Identifier>,
+	tx_id: Option<u32>,
+	tx_slate_id: Option<Uuid>,
+	expired_at: Option<u64>,
+) -> Result<(), Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	// Numeric IDs are account-local. A UUID can span both sides of a self-send.
+	let (tx_id_string, tx_vec) = match (tx_id, tx_slate_id) {
+		(Some(id), None) => {
+			let parent = parent_key_id
+				.cloned()
+				.unwrap_or_else(|| wallet.parent_key_id());
+			let tx = wallet
+				.tx_log_by_id(&parent, id)?
+				.ok_or_else(|| Error::TransactionDoesntExist(id.to_string()))?;
+			(id.to_string(), vec![tx])
+		}
+		(None, Some(slate_id)) => {
+			let mut entries = wallet.tx_log_by_slate_id(&slate_id)?;
+			if let Some(parent) = parent_key_id {
+				entries.retain(|tx| tx.parent_key_id == *parent);
+			}
+			(slate_id.to_string(), entries)
+		}
+		(None, None) => {
+			return Err(Error::TransactionCancellationError(
+				"Transaction is not defined. Please specify tx_id or tx_slate_id fields.",
+			));
+		}
+		(Some(_), Some(_)) => {
+			return Err(Error::TransactionCancellationError(
+				"Please specify only one of tx_id or tx_slate_id fields.",
+			));
+		}
+	};
 	if tx_vec.is_empty() {
 		return Err(Error::TransactionDoesntExist(tx_id_string));
+	}
+	if let Some(height) = expired_at
+		&& !tx_vec
+			.iter()
+			.any(|tx| tx.tx_slate_id == tx_slate_id && tx.is_ttl_expired(height))
+	{
+		return Ok(());
 	}
 	// There can be several transactions with the same slate ID (send file to self).
 	// Validate and resolve all of them before changing wallet state so a failure in
@@ -732,6 +763,7 @@ where
 		if tx.confirmed {
 			return Err(Error::TransactionNotCancellable(tx_id_string));
 		}
+		tx.validate_commitments()?;
 		// get outputs associated with tx (including spent, so that inputs of an
 		// externally-posted transaction still resolve for the check below)
 		let res = updater::retrieve_outputs(
@@ -747,8 +779,7 @@ where
 		// Every input commitment recorded in the tx log must resolve to a wallet
 		// output; otherwise cancellation would commit while leaving unresolvable
 		// inputs Locked (e.g. outputs persisted without a cached commitment).
-		let resolved: std::collections::HashSet<ValidatedCommitment> =
-			res.iter().map(|m| m.commit).collect();
+		let resolved: HashSet<ValidatedCommitment> = res.iter().map(|m| m.commit).collect();
 		if tx.input_commits.iter().any(|c| !resolved.contains(c)) {
 			return Err(Error::TransactionNotCancellable(format!(
 				"Unable to resolve all inputs of transaction {}. Refresh the wallet and retry; aborting to avoid leaving outputs locked.",
@@ -789,20 +820,13 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let entry = finalization_entry(
-		wallet,
-		keychain_mask,
-		tx_session.as_deref(),
-		slate,
-		is_invoiced,
-	)?;
+	let entry = resolve_finalization_entry(wallet, tx_session.as_deref(), slate, is_invoiced)?;
 	store_finalized_tx(wallet, secp, keychain_mask, tx_session, slate, entry)
 }
 
 /// Resolve the log entry once so invoice signing and storage use the same receive.
-pub(crate) fn finalization_entry<'a, T: ?Sized, C, K>(
+pub(crate) fn resolve_finalization_entry<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
-	keychain_mask: Option<&SecretKey>,
 	tx_session: Option<&TxSession>,
 	slate: &Slate,
 	is_invoiced: bool,
@@ -812,32 +836,26 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	// The local operation determines which side of a self-transfer to update.
 	let expected = if is_invoiced {
 		TxLogEntryType::TxReceived
 	} else {
 		TxLogEntryType::TxSent
 	};
 	let entry = match tx_session {
+		// A staged invoice has no durable entry until the session commits.
+		Some(_) if is_invoiced && wallet.is_slate_id_used(&slate.id)? => {
+			return Err(Error::TransactionAlreadyReceived(slate.id.to_string()));
+		}
 		Some(tx_ses) => tx_ses
 			.get_tx_log_entry()
 			.clone()
 			.ok_or_else(|| Error::TransactionDoesntExist(slate.id.to_string()))?,
 		None => {
-			let tx_vec = updater::retrieve_txs(
-				wallet,
-				keychain_mask,
-				None,
-				Some(slate.id),
-				None,
-				None,
-				false,
-				None,
-				None,
-				None,
-			)?;
-			// A self-transfer can have both a send and a receive. Refuse to
-			// guess if more than one entry matches the requested side.
+			let tx_vec = wallet.tx_log_by_slate_id(&slate.id)?;
+			// Only ordinary self-sends can have both sides in this wallet.
+			if is_invoiced && tx_vec.len() > 1 {
+				return Err(Error::TransactionAlreadyReceived(slate.id.to_string()));
+			}
 			let mut matching = tx_vec.into_iter().filter(|t| t.tx_type == expected);
 			let entry = matching
 				.next()
@@ -853,11 +871,12 @@ where
 
 	// In-memory sessions bypass the database query. Enforce the same UUID
 	// and direction for both sources before attaching a kernel.
-	if entry.tx_slate_id != Some(slate.id) || entry.tx_type != expected {
+	if entry.tx_slate_id != Some(slate.id) || entry.tx_type != expected || entry.confirmed {
 		return Err(Error::SlateValidation(
-			"Transaction log entry does not match the finalization request".to_owned(),
+			"Expected a pending transaction matching the finalization request".to_owned(),
 		));
 	}
+	entry.validate_commitments()?;
 	// The payer can add change. Every output credited to the issuer must
 	// still be present, and the credit must equal the restored invoice amount.
 	if is_invoiced
@@ -871,7 +890,7 @@ where
 	Ok(entry)
 }
 
-/// Attach the final kernel to the entry checked by `finalization_entry`.
+/// Attach the final kernel to the entry checked by `resolve_finalization_entry`.
 /// A second lookup by UUID could select a different side of a self-transfer.
 pub(crate) fn store_finalized_tx<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
@@ -887,16 +906,17 @@ where
 	K: Keychain + 'a,
 {
 	if slate.compact_slate {
-		tx.kernel_excess = Some(slate.calc_excess(secp)?);
+		tx.kernel_excess = Some(slate.calc_excess(secp)?.commitment());
 	} else {
 		tx.kernel_excess = Some(
-			*slate
+			slate
 				.tx_or_err()?
 				.body
 				.kernels
 				.first()
 				.ok_or_else(|| Error::GenericError("Finalized transaction has no kernel".into()))?
-				.validated_excess()?,
+				.validated_excess()?
+				.commitment(),
 		);
 	}
 	tx.stored_tx = Some(format!("{}.mwctx", slate.id));
@@ -942,24 +962,14 @@ where
 				.messages = Some(slate.participant_messages());
 		}
 		None => {
-			let tx_vec = updater::retrieve_txs(
-				wallet,
-				keychain_mask,
-				None,
-				Some(slate.id),
-				None,
-				None,
-				false,
-				None,
-				None,
-				None,
-			)?;
-			if tx_vec.is_empty() {
+			let mut batch = wallet.batch(secp, keychain_mask)?;
+			let entries = batch.tx_log_by_slate_id(&slate.id)?;
+			if entries.is_empty() {
 				return Err(Error::TransactionDoesntExist(slate.id.to_string()));
 			}
-			let mut batch = wallet.batch(secp, keychain_mask)?;
-			for mut tx in tx_vec.into_iter() {
-				tx.update_messages(&slate.participant_messages());
+			let messages = slate.participant_messages();
+			for mut tx in entries {
+				tx.update_messages(&messages);
 				let parent_key = tx.parent_key_id.clone();
 				batch.save_tx_log_entry(tx, &parent_key)?;
 			}

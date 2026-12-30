@@ -494,13 +494,29 @@ pub struct Batch<'a> {
 impl<'a> Batch<'a> {
 	/// Writes a single key/value pair to the db
 	pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+		self.put_with_flags(key, value, lmdb_zero::put::Flags::empty())
+	}
+
+	/// Insert in one LMDB operation, leaving any existing value untouched.
+	pub fn put_if_absent(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+		match self.put_with_flags(key, value, lmdb_zero::put::NOOVERWRITE) {
+			Err(Error::LmdbErr(lmdb_zero::Error::Code(lmdb_zero::error::KEYEXIST))) => Ok(()),
+			result => result,
+		}
+	}
+
+	fn put_with_flags(
+		&self,
+		key: &[u8],
+		value: &[u8],
+		flags: lmdb_zero::put::Flags,
+	) -> Result<(), Error> {
 		let lock = self.store.db.read();
 		let db = lock
 			.as_ref()
 			.ok_or_else(|| Error::DbUnavailable("chain db is None".to_string()))?;
 		if let Some(tx) = &self.tx_w {
-			tx.access()
-				.put(db, key, value, lmdb_zero::put::Flags::empty())?;
+			tx.access().put(db, key, value, flags)?;
 			Ok(())
 		} else {
 			return Err(Error::BatchTypeError(

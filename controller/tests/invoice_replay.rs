@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Active receives must not hide archived invoice payments or cancellations.
+//! A payment cannot reuse a UUID from another transaction in any account or log.
 
 #![cfg(feature = "test-support")]
 
@@ -29,7 +29,7 @@ use mwc_wallet_util::mwc_crates::tempfile::tempdir;
 use mwc_wallet_util::mwc_keychain::{ExtKeychain, Keychain};
 use std::sync::mpsc::channel;
 
-fn check_archived_invoice_replay(tx_type: TxLogEntryType) -> Result<(), Error> {
+fn check_invoice_replay(tx_type: TxLogEntryType, archived: bool) -> Result<(), Error> {
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
 	let directory = tempdir()?;
 	let (sender, receiver) = channel();
@@ -76,25 +76,33 @@ fn check_archived_invoice_replay(tx_type: TxLogEntryType) -> Result<(), Error> {
 
 	{
 		let mut batch = wallet.batch_no_mask()?;
+		let other = ExtKeychain::derive_key_id(2, 1, 0, 0, 0)?;
 		let mut previous = TxLogEntry::new(
-			parent_key_id.clone(),
+			other.clone(),
 			tx_type.clone(),
-			batch.next_tx_log_id(&parent_key_id)?,
+			batch.next_tx_log_id(&other)?,
 		);
 		previous.tx_slate_id = Some(invoice.id);
 		previous.confirmed = tx_type == TxLogEntryType::TxSent;
-		batch.save_tx_log_entry(previous.clone(), &parent_key_id)?;
-		batch.archive_transaction(&previous)?;
-
-		// Receive processing permits a new incoming transaction with the UUID
-		// of an older sent transaction. Its active log must not mask the archive.
-		let mut received = TxLogEntry::new(
-			parent_key_id.clone(),
-			TxLogEntryType::TxReceived,
-			batch.next_tx_log_id(&parent_key_id)?,
-		);
-		received.tx_slate_id = Some(invoice.id);
-		batch.save_tx_log_entry(received, &parent_key_id)?;
+		previous.amount_credited = invoice.amount;
+		batch.save_tx_log_entry(previous.clone(), &other)?;
+		if archived {
+			batch.archive_transaction(&previous)?;
+		}
+		if matches!(
+			tx_type,
+			TxLogEntryType::TxSent | TxLogEntryType::TxSentCancelled
+		) {
+			// Existing wallets can contain both rows. The active receipt must
+			// never hide an archived payment or cancellation.
+			let mut received = TxLogEntry::new(
+				parent_key_id.clone(),
+				TxLogEntryType::TxReceived,
+				batch.next_tx_log_id(&parent_key_id)?,
+			);
+			received.tx_slate_id = Some(invoice.id);
+			batch.save_tx_log_entry(received, &parent_key_id)?;
+		}
 		batch.commit()?;
 	}
 	let child_index = wallet.current_child_index(&parent_key_id)?;
@@ -112,13 +120,15 @@ fn check_archived_invoice_replay(tx_type: TxLogEntryType) -> Result<(), Error> {
 			false,
 			false,
 		)
-		.expect_err("archived invoice history must reject another payment");
+		.expect_err("the UUID is already used by another transaction");
 		match tx_type {
-			TxLogEntryType::TxSent => assert!(
-				matches!(&error, Error::TransactionAlreadyReceived(id) if id == &invoice.id.to_string()),
-				"unexpected replay error: {error:?}"
-			),
-			TxLogEntryType::TxSentCancelled => assert!(
+			TxLogEntryType::TxSent | TxLogEntryType::TxReceived | TxLogEntryType::TxReverted => {
+				assert!(
+					matches!(&error, Error::TransactionAlreadyReceived(id) if id == &invoice.id.to_string()),
+					"unexpected replay error: {error:?}"
+				)
+			}
+			TxLogEntryType::TxSentCancelled | TxLogEntryType::TxReceivedCancelled => assert!(
 				matches!(&error, Error::TransactionWasCancelled(id) if id == &invoice.id.to_string()),
 				"unexpected cancellation error: {error:?}"
 			),
@@ -133,10 +143,20 @@ fn check_archived_invoice_replay(tx_type: TxLogEntryType) -> Result<(), Error> {
 
 #[test]
 fn archived_paid_invoice_rejected_with_active_receive() -> Result<(), Error> {
-	check_archived_invoice_replay(TxLogEntryType::TxSent)
+	check_invoice_replay(TxLogEntryType::TxSent, true)
 }
 
 #[test]
 fn archived_cancelled_invoice_rejected_with_active_receive() -> Result<(), Error> {
-	check_archived_invoice_replay(TxLogEntryType::TxSentCancelled)
+	check_invoice_replay(TxLogEntryType::TxSentCancelled, true)
+}
+
+#[test]
+fn invoice_cannot_reuse_an_unrelated_receipt() -> Result<(), Error> {
+	for archived in [false, true] {
+		check_invoice_replay(TxLogEntryType::TxReceived, archived)?;
+		check_invoice_replay(TxLogEntryType::TxReceivedCancelled, archived)?;
+		check_invoice_replay(TxLogEntryType::TxReverted, archived)?;
+	}
+	Ok(())
 }

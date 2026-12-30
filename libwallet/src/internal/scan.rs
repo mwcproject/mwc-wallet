@@ -19,15 +19,16 @@ use crate::api_impl::owner;
 use crate::api_impl::types::InitTxArgs;
 use crate::internal::chain_session::NodeReadSession;
 use crate::internal::tx;
-use crate::internal::{keys, output_proof, updater};
+use crate::internal::{keys, output_proof};
 use crate::status::{send_status, StatusCallback, StatusMessage};
 use crate::types::*;
 use crate::wallet_lock;
 use crate::Error;
 use crate::ReplayMitigationConfig;
 use mwc_wallet_util::mwc_api;
-use mwc_wallet_util::mwc_core::consensus::DAY_HEIGHT;
-use mwc_wallet_util::mwc_core::consensus::WEEK_HEIGHT;
+use mwc_wallet_util::mwc_core::consensus::{
+	BLOCK_TIME_SEC, CUT_THROUGH_HORIZON, DAY_HEIGHT, WEEK_HEIGHT,
+};
 use mwc_wallet_util::mwc_core::core::Committed;
 use mwc_wallet_util::mwc_core::core::{Transaction, ValidatedCommitment};
 use mwc_wallet_util::mwc_core::global;
@@ -37,7 +38,7 @@ use mwc_wallet_util::mwc_crates::chrono::{Duration, Utc};
 use mwc_wallet_util::mwc_crates::lazy_static::lazy_static;
 use mwc_wallet_util::mwc_crates::log::{debug, info, warn};
 use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
-use mwc_wallet_util::mwc_crates::secp::pedersen;
+use mwc_wallet_util::mwc_crates::secp::pedersen::{self, Commitment};
 use mwc_wallet_util::mwc_crates::secp::{self, Secp256k1};
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::mwc_crates::zeroize::Zeroizing;
@@ -70,6 +71,11 @@ const REPLAY_SELF_SPEND_BATCH_SIZE: usize = 50;
 // two nominal days (2,880 blocks).
 const REPLAY_HEIGHT_GAP: u64 = 2 * DAY_HEIGHT;
 
+// For records without a block height, use the nominal duration of the
+// consensus horizon. The shorter test-chain horizon applies only to heights.
+const TX_ARCHIVE_AGE: Duration =
+	Duration::seconds(CUT_THROUGH_HORIZON as i64 * BLOCK_TIME_SEC as i64);
+
 lazy_static! {
 	static ref SCAN_INTERRUPT: RecursiveRwLock<HashMap<u32, bool>> = RecursiveRwLock::new(HashMap::new());
 }
@@ -94,7 +100,7 @@ pub fn interrupt_scan(context_id: u32) -> Result<(), Error> {
 	Ok(())
 }
 
-fn is_scan_interrupted(context_id: u32) -> bool {
+pub(super) fn is_scan_interrupted(context_id: u32) -> bool {
 	SCAN_INTERRUPT
 		.read()
 		.get(&context_id)
@@ -123,7 +129,7 @@ pub struct OutputResult {
 	pub is_coinbase: bool,
 }
 
-type NodeOutput = (ValidatedCommitment, pedersen::RangeProof, bool, u64, u64);
+pub(super) type NodeOutput = (ValidatedCommitment, pedersen::RangeProof, bool, u64, u64);
 
 #[derive(Clone, Copy, Debug)]
 enum PmmrEndExpectation {
@@ -352,60 +358,114 @@ fn scan_worker_count() -> usize {
 		.unwrap_or(1)
 }
 
-fn process_output_chunks<T, F>(
+// A job borrows a range of one immutable page through Arc. Range proofs are
+// large, so splitting a page must not copy them into per-worker vectors.
+type OutputChunk = (Arc<Vec<NodeOutput>>, std::ops::Range<usize>);
+type ProcessPage<'a, T> = dyn FnMut(Vec<NodeOutput>) -> Result<Vec<T>, Error> + 'a;
+
+struct OutputWorker<'scope, T> {
+	jobs: std::sync::mpsc::SyncSender<OutputChunk>,
+	results: std::sync::mpsc::Receiver<T>,
+	handle: std::thread::ScopedJoinHandle<'scope, Result<(), Error>>,
+}
+
+fn with_output_workers<T, R>(
 	secp: &mut Secp256k1,
 	context_id: u32,
-	outputs: &[NodeOutput],
-	process_chunk: F,
-) -> Result<Vec<T>, Error>
+	max_workers: usize,
+	process_chunk: impl Fn(&mut Secp256k1, &[NodeOutput]) -> Result<T, Error> + Sync,
+	run: impl FnOnce(&mut ProcessPage<'_, T>) -> Result<R, Error>,
+) -> Result<R, Error>
 where
 	T: Send,
-	F: Fn(&mut Secp256k1, &[NodeOutput]) -> Result<T, Error> + Sync,
 {
-	let workers = scan_worker_count().min((outputs.len() / 64).max(1));
-	if workers <= 1 {
-		return Ok(vec![process_chunk(secp, outputs)?]);
-	}
-	let chain_type = global::get_chain_type(context_id);
+	let process_chunk = &process_chunk;
 	std::thread::scope(|scope| {
-		let mut handles = Vec::new();
-		let mut spawn_error = None;
-		let process_chunk = &process_chunk;
-		for (i, chunk) in outputs.chunks(outputs.len().div_ceil(workers)).enumerate() {
-			let handle = std::thread::Builder::new()
-				.name(format!("wallet-scan-{}", i))
-				.spawn_scoped(scope, move || {
-					// Unit-test chain overrides are thread-local; carry the effective
-					// network into workers rather than relying on context zero.
-					global::set_local_chain_type(chain_type);
-					let mut secp = Secp256k1::with_caps(secp::ContextFlag::Commit)?;
-					process_chunk(&mut secp, chunk)
-				});
-			match handle {
-				Ok(handle) => handles.push(handle),
-				Err(e) => {
-					spawn_error = Some(Error::from(e));
-					break;
-				}
+		let mut workers: Vec<OutputWorker<T>> = Vec::new();
+		let result = run(&mut |outputs| {
+			let count = max_workers.min(outputs.len() / 64);
+			if count <= 1 {
+				return Ok(vec![process_chunk(secp, &outputs)?]);
 			}
+
+			// Start workers lazily. A small first or last page needs no extra
+			// threads. Each context and its proof generators stay on one thread.
+			while workers.len() < count {
+				let chain_type = global::get_chain_type(context_id);
+				let (jobs, inbox) = std::sync::mpsc::sync_channel::<OutputChunk>(1);
+				let (reply, results) = std::sync::mpsc::sync_channel(1);
+				let handle = std::thread::Builder::new()
+					.name(format!("wallet-scan-{}", workers.len()))
+					.spawn_scoped(scope, move || -> Result<(), Error> {
+						global::set_local_chain_type(chain_type);
+						let mut secp = Secp256k1::with_caps(secp::ContextFlag::Commit)?;
+						for (page, range) in inbox {
+							let chunk = process_chunk(&mut secp, &page[range])?;
+							if reply.send(chunk).is_err() {
+								break;
+							}
+						}
+						Ok(())
+					})?;
+				workers.push(OutputWorker {
+					jobs,
+					results,
+					handle,
+				});
+			}
+
+			// Dispatch the whole page before receiving results in PMMR order.
+			// At most one job and one reply per worker can be outstanding.
+			let page = Arc::new(outputs);
+			let chunk_size = page.len().div_ceil(count);
+			let starts = (0..page.len()).step_by(chunk_size);
+			let active = &workers[..starts.len()];
+			let disconnected = || Error::GenericError("Output scan worker stopped".to_owned());
+			for (worker, start) in active.iter().zip(starts) {
+				let end = start.saturating_add(chunk_size).min(page.len());
+				worker
+					.jobs
+					.send((Arc::clone(&page), start..end))
+					.map_err(|_| disconnected())?;
+			}
+			active
+				.iter()
+				.map(|worker| worker.results.recv().map_err(|_| disconnected()))
+				.collect()
+		});
+
+		// Close all work queues and join even on scan failure. A disconnected
+		// channel above is reported as the original worker error or panic here.
+		let mut status = Ok(());
+		for worker in workers {
+			drop(worker.jobs);
+			drop(worker.results);
+			let joined = worker.handle.join().unwrap_or_else(|_| {
+				Err(Error::GenericError(
+					"Output scan worker panicked".to_owned(),
+				))
+			});
+			status = status.and(joined);
 		}
-		// Join every worker before propagating failures. Ordered collection also
-		// preserves PMMR order regardless of which worker finishes first.
-		let results: Vec<Result<T, Error>> = handles
-			.into_iter()
-			.map(|handle| {
-				handle.join().unwrap_or_else(|_| {
-					Err(Error::GenericError(
-						"Output scan worker panicked".to_owned(),
-					))
-				})
-			})
-			.collect();
-		if let Some(error) = spawn_error {
-			return Err(error);
-		}
-		results.into_iter().collect()
+		status?;
+		result
 	})
+}
+
+// Block-based scans already have all their outputs in a single page.
+fn process_output_chunks<T: Send>(
+	secp: &mut Secp256k1,
+	context_id: u32,
+	outputs: Vec<NodeOutput>,
+	process_chunk: impl Fn(&mut Secp256k1, &[NodeOutput]) -> Result<T, Error> + Sync,
+) -> Result<Vec<T>, Error> {
+	with_output_workers(
+		secp,
+		context_id,
+		scan_worker_count(),
+		process_chunk,
+		|process| process(outputs),
+	)
 }
 
 fn identify_utxo_outputs<'a, K: Keychain + 'a>(
@@ -417,7 +477,7 @@ fn identify_utxo_outputs<'a, K: Keychain + 'a>(
 	should_self_spend: bool,
 	self_spend_amount: u64,
 ) -> Result<(Vec<OutputResult>, Vec<OutputResult>), Error> {
-	let results = process_output_chunks(secp, context_id, &outputs, |secp, chunk| {
+	let results = process_output_chunks(secp, context_id, outputs, |secp, chunk| {
 		identify_utxo_outputs_serial(
 			secp,
 			context_id,
@@ -455,21 +515,15 @@ where
 	let builder = proof::ProofBuilder::new(secp, keychain)?;
 
 	for chunk in outputs.chunks(64) {
-		if is_scan_interrupted(context_id) {
-			return Err(Error::Interrupted);
-		}
-		let verified = output_proof::VerifiedOutputProof::verify_batch(
-			secp,
-			chunk.iter().map(|out| (out.0, out.1)).collect(),
-		)?;
-		for (output, verified) in chunk.iter().zip(verified) {
+		let matches = output_proof::rewind_wallet_batch(secp, context_id, chunk, &builder)?;
+		for candidate in matches {
 			if is_scan_interrupted(context_id) {
 				return Err(Error::Interrupted);
 			}
 
-			let (commit, _, is_coinbase, height, mmr_index) = output;
+			let (commit, _, is_coinbase, height, mmr_index) = candidate.output;
 			let Some((amount, key_id, switch, built_height)) =
-				verified.rewind_with_height(secp, keychain, &builder)?
+				candidate.owned_output(secp, keychain)?
 			else {
 				continue;
 			};
@@ -581,23 +635,13 @@ fn identify_rewind_hash_outputs_serial(
 ) -> Result<Vec<ViewWalletOutputResult>, Error> {
 	let mut found = Vec::new();
 	for chunk in outputs.chunks(64) {
-		if is_scan_interrupted(context_id) {
-			return Err(Error::Interrupted);
-		}
-		// Rewind is a decryption primitive, not proof validation. Verify every
-		// proof first, including proofs that do not match the viewing credential.
-		let verified = output_proof::VerifiedOutputProof::verify_batch(
-			secp,
-			chunk.iter().map(|out| (out.0, out.1)).collect(),
-		)?;
-		for (output, verified) in chunk.iter().zip(verified) {
+		let matches = output_proof::rewind_view_batch(secp, context_id, chunk, rewind_hash)?;
+		for candidate in matches {
 			if is_scan_interrupted(context_id) {
 				return Err(Error::Interrupted);
 			}
-			let Some(value) = verified.rewind_value(secp, rewind_hash)? else {
-				continue;
-			};
-			let (commit, _, is_coinbase, height, mmr_index) = output;
+			let value = candidate.value;
+			let (commit, _, is_coinbase, height, mmr_index) = candidate.output;
 			let lock_height = if *is_coinbase {
 				height
 					.checked_add(global::coinbase_maturity(context_id))
@@ -655,6 +699,7 @@ where
 		last_pmmr_index: 0,
 	};
 	vw.last_pmmr_index = process_output_pages(
+		secp,
 		context_id,
 		client,
 		session.connection,
@@ -662,11 +707,11 @@ where
 		end_expectation,
 		true,
 		status_callback,
-		|outputs| {
-			let chunks = process_output_chunks(secp, context_id, &outputs, |secp, chunk| {
-				identify_rewind_hash_outputs_serial(secp, context_id, &rewind_hash_bytes, chunk)
-			})?;
-			for output in chunks.into_iter().flatten() {
+		|secp, chunk| {
+			identify_rewind_hash_outputs_serial(secp, context_id, &rewind_hash_bytes, chunk)
+		},
+		|found| {
+			for output in found {
 				vw.total_balance = vw.total_balance.checked_add(output.value).ok_or_else(|| {
 					Error::DataOverflow(format!(
 						"scan::collect_chain_outputs_rewind_hash, view-wallet balance overflow, total_balance={} output_value={}",
@@ -741,6 +786,7 @@ where
 	let mut owned = Vec::new();
 	let mut replay = Vec::new();
 	process_output_pages(
+		secp,
 		context_id,
 		&client,
 		expected_connection,
@@ -748,16 +794,18 @@ where
 		end_expectation,
 		show_progress,
 		status_callback,
-		|outputs| {
-			let (mut found, mut candidates) = identify_utxo_outputs(
+		|secp, chunk| {
+			identify_utxo_outputs_serial(
 				secp,
 				context_id,
 				keychain,
-				outputs,
+				chunk,
 				None,
 				should_self_spend,
 				self_spend_amount,
-			)?;
+			)
+		},
+		|(mut found, mut candidates)| {
 			owned.append(&mut found);
 			replay.append(&mut candidates);
 			Ok(())
@@ -767,8 +815,9 @@ where
 }
 
 // Fetch and validate one page ahead while the caller processes the previous
-// page. The callback stays on the caller's thread, and errors discard all results.
-fn process_output_pages<C, F>(
+// page. The caller collects chunks in order and discards all results on error.
+fn process_output_pages<C, T>(
+	secp: &mut Secp256k1,
 	context_id: u32,
 	client: &C,
 	expected_connection: NodeConnectionId,
@@ -776,17 +825,16 @@ fn process_output_pages<C, F>(
 	end_expectation: PmmrEndExpectation,
 	show_progress: bool,
 	status_callback: Option<&StatusCallback<'_>>,
-	mut process_page: F,
+	process_chunk: impl Fn(&mut Secp256k1, &[NodeOutput]) -> Result<T, Error> + Sync,
+	mut collect_chunk: impl FnMut(T) -> Result<(), Error>,
 ) -> Result<u64, Error>
 where
 	C: NodeClient,
-	F: FnMut(Vec<NodeOutput>) -> Result<(), Error>,
+	T: Send,
 {
+	let max_workers = scan_worker_count();
 	if show_progress {
-		info!(
-			"Checking output proofs with up to {} workers",
-			scan_worker_count()
-		);
+		info!("Checking output proofs with up to {} workers", max_workers);
 	}
 
 	let batch_size = 1000;
@@ -860,7 +908,7 @@ where
 		// Consume the receiver inside this closure so every error drops it before
 		// joining the reader. Otherwise a blocked send could prevent shutdown.
 		type PageStats = (u64, u64, usize, std::time::Duration, std::time::Duration);
-		let processed = (move || -> Result<PageStats, Error> {
+		let process_pages = move |process: &mut ProcessPage<'_, T>| -> Result<PageStats, Error> {
 			let mut last_pmmr_index = 0;
 			let mut page_count = 0u64;
 			let mut output_count_total = 0usize;
@@ -922,7 +970,9 @@ where
 				);
 				let output_count = outputs.len();
 				let processing_started = std::time::Instant::now();
-				process_page(outputs)?;
+				for chunk in process(outputs)? {
+					collect_chunk(chunk)?;
+				}
 				last_pmmr_index = last_retrieved_index;
 
 				let processing_elapsed = processing_started.elapsed();
@@ -944,7 +994,9 @@ where
 				fetch_total,
 				processing_total,
 			))
-		})();
+		};
+		let processed =
+			with_output_workers(secp, context_id, max_workers, process_chunk, process_pages);
 		let read_result = reader.join().unwrap_or_else(|_| {
 			Err(Error::GenericError(
 				"Output scan reader panicked".to_owned(),
@@ -983,7 +1035,8 @@ where
 	K: Keychain + 'a,
 {
 	let node_client = wallet.w2n_client().clone();
-	let commit = wallet.calc_commit(secp, keychain_mask, output.value, &output.key_id)?;
+	// Proof rewind already checked this commitment against the amount and key.
+	let commit = output.commit;
 	let parent_key_id = keys::output_parent_key_id(&output.key_id)?;
 	let output_n_child = output.n_child;
 	let commit_hex = mwc_util::ToHex::to_hex(&commit);
@@ -993,8 +1046,12 @@ where
 	// records. Reuse a log id only when one trustworthy account-local creator
 	// remains. Otherwise the recovery branch below creates a clean transaction
 	// instead of aborting the scan or guessing which damaged record was intended.
-	let (creator_log_id, candidate_count, valid_candidate_count) =
-		select_output_creator_log_id(output_creators, transactions, &parent_key_id, &commit);
+	let (creator_log_id, candidate_count, valid_candidate_count) = select_output_creator_log_id(
+		output_creators,
+		transactions,
+		&parent_key_id,
+		commit.as_ref(),
+	);
 	if candidate_count > 0 && creator_log_id.is_none() {
 		warn!(
 			"Restored output {} in account {} has {} recorded creator candidates, but {} trustworthy candidates; creating a recovery transaction",
@@ -1002,7 +1059,7 @@ where
 		);
 	}
 	let active_spender_log_id =
-		select_active_output_spender_log_id(transactions, &parent_key_id, &commit)?;
+		select_active_output_spender_log_id(transactions, &parent_key_id, commit.as_ref())?;
 	let mut batch = wallet.batch(secp, keychain_mask)?;
 
 	let creation_log_id = {
@@ -1024,7 +1081,7 @@ where
 			t.output_height = output.height;
 			t.amount_credited = output.value;
 			t.num_outputs = 1;
-			t.output_commits = vec![output.commit];
+			t.output_commits = vec![output.commit.commitment()];
 			// The output was proven to be on chain by the scan, so this header
 			// exists; a read failure is a node/transport problem and must not
 			// leave a confirmed record without its confirmation data.
@@ -1059,7 +1116,7 @@ where
 		key_id: output.key_id,
 		n_child: output_n_child,
 		mmr_index: Some(output.mmr_index),
-		commit: Some(commit),
+		commit: Some(commit.commitment()),
 		value: output.value,
 		status,
 		height: output.height,
@@ -1110,7 +1167,7 @@ fn restore_and_self_spend_replay_candidates<'a, T: ?Sized, C, K>(
 	keychain_mask: Option<&SecretKey>,
 	replay_candidates: Vec<OutputResult>,
 	tip_height: u64,
-	known_outputs: &HashMap<ValidatedCommitment, WalletOutputInfo>,
+	known_outputs: &HashMap<Commitment, WalletOutputInfo>,
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 	found_parents: &mut HashMap<Identifier, u32>,
 	session: &NodeReadSession,
@@ -1157,11 +1214,11 @@ where
 		let active_spender_log_id = select_active_output_spender_log_id(
 			transactions,
 			&parent_key_id,
-			&replay_output.commit,
+			replay_output.commit.as_ref(),
 		)?;
 		let already_protected = active_spender_log_id.is_some();
 
-		if let Some(known_output) = known_outputs.get(&commit) {
+		if let Some(known_output) = known_outputs.get(commit.as_ref()) {
 			// History detection deliberately removes the replay from the normal
 			// reconciliation set, because its still-confirmed spending
 			// transaction must not be reverted. Consequently the old output
@@ -1175,7 +1232,7 @@ where
 			reconcile_wallet_output_parent(
 				&mut spendable_output,
 				&parent_key_id,
-				&replay_output.commit,
+				replay_output.commit.as_ref(),
 				&output_creators,
 				transactions,
 			);
@@ -1296,17 +1353,14 @@ struct WalletOutputInfo {
 	// Keep every original DB key so repaired indexes and duplicate copies can be cleaned up.
 	stored_outputs: Vec<OutputData>,
 	output: OutputData,
-	commit: ValidatedCommitment,
-	tx_input_uuid: HashSet<TxUuidPlus>,  // transactions where this commit is input
+	commit: Commitment,
+	tx_input_uuid: HashSet<TxUuidPlus>, // transactions where this commit is input
 	tx_output_uuid: HashSet<TxUuidPlus>, // transactions where this commit is output
 }
 
 impl WalletOutputInfo {
-	pub fn new(output: OutputData) -> Result<WalletOutputInfo, Error> {
-		let commit = output.commit.ok_or_else(|| {
-			Error::GenericError("Scan output is missing its derived commitment".into())
-		})?;
-		Ok(WalletOutputInfo {
+	fn new(output: OutputData, commit: Commitment) -> Self {
+		Self {
 			updated: false,
 			at_chain: None,
 			stored_outputs: vec![output.clone()],
@@ -1314,7 +1368,7 @@ impl WalletOutputInfo {
 			commit,
 			tx_input_uuid: HashSet::new(),
 			tx_output_uuid: HashSet::new(),
-		})
+		}
 	}
 
 	pub fn add_tx_input_uuid(&mut self, uuid: &TxUuidPlus) {
@@ -1348,50 +1402,70 @@ impl TxUuidPlus {
 			parent_key_id,
 		}
 	}
-
-	fn tx_id(&self) -> String {
-		format!("{}/{}", self.id, self.parent_key_id)
-	}
 }
 
+/// One active transaction log entry and the evidence collected during this scan.
 #[derive(Debug)]
 struct WalletTxInfo {
 	updated: bool,       // true if data was updated, we need push it into DB
 	tx_uuid: TxUuidPlus, // transaction uuid++. Format:  "{}/{}/{}", uuid_str, tx.id, tx.parent_key_id.to_hex()
 	tx_log: TxLogEntry,
-	// Complete stored-transaction commitments. Keep using these for legacy
-	// reconciliation because damaged log entries may have lost their direct
-	// commitment lists. They cannot safely choose a single creator for
-	// tx_log_entry: self-send sender and receiver logs share the stored transaction.
-	input_commit: HashSet<ValidatedCommitment>,
-	output_commit: HashSet<ValidatedCommitment>,
-	// Output commitments directly recorded by this account-local transaction log.
-	owned_output_commit: HashSet<ValidatedCommitment>,
+	// A stored transaction may cover both sides of a self-send. Its verified
+	// points are distinct from the account-local identifiers in tx_log.
+	stored_inputs: Vec<ValidatedCommitment>,
+	stored_outputs: Vec<ValidatedCommitment>,
+	stored_kernel: Option<ValidatedCommitment>,
 	// Chain evidence shared by legacy and cancelled-receipt recovery in this scan.
 	observed_receive_height: Option<u64>,
 	kernel_validation: Option<bool>, // Kernel validation flag. None - mean not validated because of height
 }
 
 impl WalletTxInfo {
-	pub fn new(tx_uuid: TxUuidPlus, tx_log: TxLogEntry) -> WalletTxInfo {
-		let owned_output_commit: HashSet<ValidatedCommitment> =
-			tx_log.output_commits.iter().copied().collect();
-		WalletTxInfo {
+	fn new(tx_uuid: TxUuidPlus, tx_log: TxLogEntry) -> Self {
+		Self {
 			updated: false,
 			tx_uuid,
-			input_commit: tx_log.input_commits.iter().copied().collect(),
-			output_commit: owned_output_commit.clone(),
-			owned_output_commit,
+			stored_inputs: Vec::new(),
+			stored_outputs: Vec::new(),
+			stored_kernel: None,
 			observed_receive_height: None,
 			tx_log,
 			kernel_validation: None,
 		}
 	}
 
-	fn find_receive_height(
-		&self,
-		outputs: &HashMap<ValidatedCommitment, WalletOutputInfo>,
-	) -> Option<u64> {
+	// Borrow the encoding only for comparisons. Repeated identifiers are
+	// harmless for membership checks and set insertion.
+	fn input_ids(&self) -> impl Iterator<Item = &Commitment> {
+		self.tx_log
+			.input_commits
+			.iter()
+			.chain(self.stored_inputs.iter().map(AsRef::as_ref))
+	}
+
+	fn output_ids(&self) -> impl Iterator<Item = &Commitment> {
+		// A self-send file also contains change. A receipt with recorded
+		// outputs can only be credited for those specific commitments.
+		let stored = if self.tx_log.tx_type.is_send() || self.tx_log.output_commits.is_empty() {
+			self.stored_outputs.as_slice()
+		} else {
+			&[]
+		};
+		self.tx_log
+			.output_commits
+			.iter()
+			.chain(stored.iter().map(AsRef::as_ref))
+	}
+
+	fn confirms_spend(&self, input: &Commitment) -> bool {
+		// A reorg or a mined cancelled send can change the status before the
+		// scan saves it. An index hit must still match the referenced log.
+		self.kernel_validation
+			.unwrap_or_else(|| self.tx_log.is_confirmed_spend())
+			&& self.tx_log.input_commits.contains(input)
+	}
+
+	fn find_receive_height(&self, outputs: &HashMap<Commitment, WalletOutputInfo>) -> Option<u64> {
 		let needs_height = matches!(
 			self.tx_log.tx_type,
 			TxLogEntryType::TxReverted | TxLogEntryType::TxReceivedCancelled
@@ -1401,20 +1475,13 @@ impl WalletTxInfo {
 		if !needs_height {
 			return None;
 		}
-		let latest_height = |commits: &HashSet<ValidatedCommitment>| {
-			commits
-				.iter()
-				.filter_map(|commit| outputs.get(commit))
-				.filter(|out| {
-					out.at_chain == Some(true)
-						&& out.output.root_key_id == self.tx_log.parent_key_id
-				})
-				.map(|out| out.output.height)
-				.max()
-		};
-		// Prefer the receipt's own outputs. In incomplete history the stored transaction
-		// may supply the only match. The latest match gives the fewest confirmations.
-		latest_height(&self.owned_output_commit).or_else(|| latest_height(&self.output_commit))
+		self.output_ids()
+			.filter_map(|commit| {
+				let out = outputs.get(commit)?;
+				(out.at_chain == Some(true) && out.output.root_key_id == self.tx_log.parent_key_id)
+					.then_some(out.output.height)
+			})
+			.max()
 	}
 
 	fn confirm_at_height(
@@ -1438,12 +1505,10 @@ impl WalletTxInfo {
 		Ok(())
 	}
 
-	/// Merge a stored transaction into this log entry before checking its kernel.
+	/// Keep verified transaction data for this scan, separate from the logged commitments.
 	pub fn add_transaction(&mut self, tx: Transaction) {
-		// 1. A send and a receive can share a UUID and therefore a file.
-		// Check the receive's own commitments before importing anything from it.
-		// Legacy logs with no recorded commitments lack evidence of a mismatch,
-		// so preserve their existing scan behavior.
+		// A send and a receive can share a file. Check the receipt's recorded
+		// outputs before accepting any data from the stored transaction.
 		if matches!(
 			self.tx_log.tx_type,
 			TxLogEntryType::TxReceived
@@ -1452,20 +1517,20 @@ impl WalletTxInfo {
 		) && !self.tx_log.output_commits.is_empty()
 			&& !self.tx_log.outputs_in_transaction(&tx)
 		{
-			// 2. An older wallet may have copied the file's kernel into this
+			// An older wallet may have copied the file's kernel into this
 			// receive. Only remove that exact kernel. A different kernel may
 			// independently identify a real payment.
 			if tx
 				.kernels()
 				.iter()
 				.filter_map(|k| k.excess.as_ref())
-				.any(|excess| Some(excess) == self.tx_log.kernel_excess.as_ref())
+				.any(|excess| Some(excess.as_ref()) == self.tx_log.kernel_excess.as_ref())
 			{
 				warn!(
 					"Ignoring stored transaction missing receive outputs for {}",
 					self.tx_uuid.uuid_str
 				);
-				// 3. Withdraw the unsupported confirmation and file reference.
+				// Withdraw the unsupported confirmation and file reference.
 				// The sender's entry and transaction file remain intact. Mark
 				// this entry for saving even if the scan finds no other changes.
 				self.tx_log.kernel_excess = None;
@@ -1474,23 +1539,20 @@ impl WalletTxInfo {
 				self.tx_log.stored_tx = None;
 				self.updated = true;
 			}
-			// 4. Stop before importing unrelated inputs and change. Otherwise
-			// the later output check could mistake change for a received payment.
 			return;
 		}
 
-		// 5. For a matching self-transfer, keep the full transaction available
-		// for reconciliation while owned_output_commit stays account-specific.
-		self.input_commit.extend(tx.inputs_committed());
-		self.output_commit.extend(tx.outputs_committed());
+		self.stored_inputs = tx.inputs_committed().copied().collect();
+		self.stored_outputs = tx.outputs_committed().copied().collect();
+		self.stored_kernel = tx.body.kernels.first().and_then(|k| k.excess);
 
-		// 6. A self-transfer may have a provisional kernel from before both
+		// A self-transfer may have a provisional kernel from before both
 		// parties signed. Fill a missing kernel or refresh a pending one.
 		if self.tx_log.kernel_excess.is_none()
 			|| (!self.tx_log.confirmed && !self.tx_log.is_cancelled_reverted())
 		{
-			if let Some(excess) = tx.body.kernels.first().and_then(|k| k.excess) {
-				self.tx_log.kernel_excess = Some(excess);
+			if let Some(excess) = self.stored_kernel {
+				self.tx_log.kernel_excess = Some(excess.commitment());
 				self.updated = true;
 			}
 		}
@@ -1500,24 +1562,23 @@ impl WalletTxInfo {
 // Output transaction ids are account-local, so a commitment alone is not a
 // sufficient lookup key. Keep all matches so damaged/duplicated history is
 // reported explicitly instead of being resolved by HashMap iteration order.
-type OutputCreatorKey = (Identifier, ValidatedCommitment); // (parent key id, commitment)
+type OutputCreatorKey = (Identifier, Commitment); // (parent key id, commitment)
 type OutputCreatorMap = HashMap<OutputCreatorKey, Vec<TxUuidPlus>>;
 
-fn output_creator_key(
-	parent_key_id: &Identifier,
-	commit: &ValidatedCommitment,
-) -> OutputCreatorKey {
+fn output_creator_key(parent_key_id: &Identifier, commit: &Commitment) -> OutputCreatorKey {
 	(parent_key_id.clone(), *commit)
 }
 
 fn build_output_creator_map(transactions: &HashMap<TxUuidPlus, WalletTxInfo>) -> OutputCreatorMap {
 	let mut creators: OutputCreatorMap = HashMap::new();
 	for tx in transactions.values() {
-		for commit in &tx.owned_output_commit {
-			creators
+		for commit in &tx.tx_log.output_commits {
+			let owners = creators
 				.entry(output_creator_key(&tx.tx_log.parent_key_id, commit))
-				.or_default()
-				.push(tx.tx_uuid.clone());
+				.or_default();
+			if owners.last() != Some(&tx.tx_uuid) {
+				owners.push(tx.tx_uuid.clone());
+			}
 		}
 	}
 	creators
@@ -1531,7 +1592,7 @@ fn select_output_creator_log_id(
 	output_creators: &OutputCreatorMap,
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 	parent_key_id: &Identifier,
-	commit: &ValidatedCommitment,
+	commit: &Commitment,
 ) -> (Option<u32>, usize, usize) {
 	let candidates = match output_creators.get(&output_creator_key(parent_key_id, commit)) {
 		Some(candidates) => candidates,
@@ -1544,7 +1605,7 @@ fn select_output_creator_log_id(
 		.filter_map(|uuid| transactions.get(uuid))
 		.filter(|creator| {
 			creator.tx_log.parent_key_id == *parent_key_id
-				&& creator.owned_output_commit.contains(commit)
+				&& creator.tx_log.output_commits.contains(commit)
 		})
 		.map(|creator| creator.tx_log.id)
 		.collect();
@@ -1568,12 +1629,12 @@ fn select_output_creator_log_id(
 fn select_active_output_spender_log_id(
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 	parent_key_id: &Identifier,
-	commit: &ValidatedCommitment,
+	commit: &Commitment,
 ) -> Result<Option<u32>, Error> {
 	active_spender_log_id(
 		transactions
 			.values()
-			.filter(|tx| tx.input_commit.contains(commit)),
+			.filter(|tx| tx.input_ids().any(|input| input == commit)),
 		parent_key_id,
 		|| commit.to_hex(),
 	)
@@ -1636,7 +1697,7 @@ fn repaired_coinbase_output_log_id(
 fn reconcile_wallet_output_parent(
 	output: &mut OutputData,
 	recovered_parent: &Identifier,
-	commit: &ValidatedCommitment,
+	commit: &Commitment,
 	output_creators: &OutputCreatorMap,
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 ) -> bool {
@@ -1668,75 +1729,6 @@ fn reconcile_wallet_output_parent(
 	true
 }
 
-fn add_confirmed_tx_log_input_commits(
-	commits: &mut HashSet<ValidatedCommitment>,
-	tx_log: &TxLogEntry,
-) -> bool {
-	if !tx_log.confirmed || tx_log.is_cancelled_reverted() {
-		return false;
-	}
-	commits.extend(tx_log.input_commits.iter().copied());
-	true
-}
-
-/// Collect immutable replay evidence without merging archived transactions into
-/// the mutable scan map. Archived entries are only written after they cross the
-/// chain archive horizon; their confirmed state is therefore the source of truth
-/// in the same way as an active confirmed transaction below the scan boundary.
-fn collect_transaction_history_spends<'a, T: ?Sized, C, K>(
-	wallet: &T,
-	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
-) -> Result<HashSet<ValidatedCommitment>, Error>
-where
-	T: WalletBackend<'a, C, K>,
-	C: NodeClient + 'a,
-	K: Keychain + 'a,
-{
-	let mut confirmed_spends = HashSet::new();
-
-	for tx in transactions.values() {
-		let confirmed = match tx.kernel_validation {
-			// A current on-chain kernel is stronger evidence than a stale local
-			// cancelled/reverted state. Transaction validation normalizes that state
-			// later in the scan, after replay candidates have already been selected.
-			Some(kernel_is_on_chain) => kernel_is_on_chain,
-			None => tx.tx_log.confirmed && !tx.tx_log.is_cancelled_reverted(),
-		};
-		if confirmed {
-			confirmed_spends.extend(tx.input_commit.iter().copied());
-		}
-	}
-
-	// A self-send can have multiple account-local log entries sharing one stored
-	// transaction. Read each archived transaction file at most once.
-	let mut loaded_stored_transactions = HashSet::new();
-	// Failure to enumerate the archive remains fatal: silently dropping unknown
-	// archived entries would make replay evidence incomplete and could restore a
-	// previously spent output as ordinary spendable funds.
-	for tx_log in wallet.tx_log_archive_iter()? {
-		if !add_confirmed_tx_log_input_commits(&mut confirmed_spends, &tx_log) {
-			continue;
-		}
-
-		if let Some(tx_slate_id) = tx_log.tx_slate_id {
-			let uuid = tx_slate_id.to_string();
-			if loaded_stored_transactions.insert(uuid.clone()) {
-				match wallet.get_stored_tx_by_uuid(&uuid, true) {
-					Ok(transaction) => confirmed_spends.extend(transaction.inputs_committed()),
-					// A stored transaction was not required by older log formats. The
-					// account-local input commitments above remain valid evidence.
-					Err(Error::TransactionNotFound(_)) => {}
-					// A corrupt stored transaction can hide inputs that older log entries
-					// did not record. Continuing here would fail open, so retain the error.
-					Err(e) => return Err(e),
-				}
-			}
-		}
-	}
-
-	Ok(confirmed_spends)
-}
-
 /// Remove outputs from the normal scan result when wallet transaction history
 /// proves that the same commitment was already consumed by a transaction which
 /// remains on the current chain.
@@ -1748,7 +1740,7 @@ where
 /// legitimately returned to the UTXO set after a reorg.
 fn take_transaction_history_replay_candidates(
 	chain_outs: &mut Vec<OutputResult>,
-	confirmed_spends: &HashSet<ValidatedCommitment>,
+	confirmed_spends: &HashSet<Commitment>,
 	replay_config: &ReplayMitigationConfig,
 ) -> Vec<OutputResult> {
 	if !replay_config.replay_mitigation_flag {
@@ -1761,7 +1753,7 @@ fn take_transaction_history_replay_candidates(
 			return true;
 		}
 
-		if confirmed_spends.contains(&chain_output.commit) {
+		if confirmed_spends.contains(chain_output.commit.as_ref()) {
 			warn!(
 				"Replay attack output detected from wallet transaction history: commitment {:?} is unspent again after its spending transaction was confirmed",
 				chain_output.commit
@@ -1783,11 +1775,13 @@ fn ensure_output_cached_commit<K: Keychain>(
 	secp: &Secp256k1,
 	keychain: &K,
 	output: &mut OutputData,
-) -> Result<(ValidatedCommitment, bool), Error> {
-	let repaired = output.commit.is_none();
-	let commit = output.commitment(secp, keychain)?;
+) -> Result<(Commitment, bool), Error> {
+	if let Some(commit) = output.commit {
+		return Ok((commit, false));
+	}
+	let commit = output.commitment_id(secp, keychain)?.commitment();
 	output.commit = Some(commit);
-	Ok((commit, repaired))
+	Ok((commit, true))
 }
 
 // Getting: - transactions from wallet,
@@ -1811,14 +1805,13 @@ fn get_wallet_and_chain_data<'a, T: ?Sized, C, K>(
 	show_progress: bool,
 	status_callback: Option<&StatusCallback<'_>>,
 	do_full_outputs_refresh: bool, // true expected at the first and in case of reorgs
-	replay_config: Option<ReplayMitigationConfig>,
 	session: &NodeReadSession,
 ) -> Result<
 	(
-		HashMap<ValidatedCommitment, WalletOutputInfo>, // Outputs. Key: Commit
-		Vec<OutputResult>,                 // Chain outputs
-		HashMap<TxUuidPlus, WalletTxInfo>, // Slate based Transaction. Key: tx uuid
-		Vec<OutputResult>,                 // Outputs selected for replay-mitigation self-spend
+		HashMap<Commitment, WalletOutputInfo>, // Outputs. Key: Commit
+		Vec<OutputResult>,                     // Chain outputs
+		HashMap<TxUuidPlus, WalletTxInfo>,     // Slate based Transaction. Key: tx uuid
+		Vec<OutputResult>,                     // Outputs selected for replay-mitigation self-spend
 	),
 	Error,
 >
@@ -1832,19 +1825,22 @@ where
 			"Wallet scan start height exceeds end height".to_owned(),
 		));
 	}
-	let self_spend_candidate_list: Vec<OutputResult>;
+	let mut self_spend_candidate_list: Vec<OutputResult>;
 
 	// Resulting wallet's outputs with extended info
 	// Key: commit
-	let mut outputs: HashMap<ValidatedCommitment, WalletOutputInfo> = HashMap::new();
+	let mut outputs: HashMap<Commitment, WalletOutputInfo> = HashMap::new();
 	let mut spendable_outputs: usize = 0;
 
 	let context_id = wallet.get_context_id();
+	let replay_config = get_replay_config(context_id);
+	let mut candidates: HashSet<Commitment> = HashSet::new();
+	let mut active_txs: HashMap<(&Identifier, u32), &WalletTxInfo> = HashMap::new();
 
 	// Wallet's transactions with extended info
 	// Key: transaction uuid
 	let mut transactions: HashMap<TxUuidPlus, WalletTxInfo> = HashMap::new();
-	let chain_outs: Vec<OutputResult>;
+	let mut chain_outs: Vec<OutputResult>;
 
 	// The backend keys output records by key id and MMR index, not by
 	// commitment, so distinct records can carry the same cached commitment
@@ -1852,8 +1848,7 @@ where
 	// silently evict the earlier record from the scan; collect the full
 	// duplicate sets instead and reconcile them explicitly below, once the
 	// chain data is available.
-	let mut duplicate_wallet_outputs: HashMap<ValidatedCommitment, Vec<OutputData>> =
-		HashMap::new();
+	let mut duplicate_wallet_outputs: HashMap<Commitment, Vec<OutputData>> = HashMap::new();
 	{
 		// First, reading data from the wallet
 		{
@@ -1861,7 +1856,7 @@ where
 			for mut w_out in wallet.iter()? {
 				let (commit, repaired_commit) =
 					ensure_output_cached_commit(secp, &keychain, &mut w_out)?;
-				let mut output_info = WalletOutputInfo::new(w_out.clone())?;
+				let mut output_info = WalletOutputInfo::new(w_out.clone(), commit);
 				output_info.updated = repaired_commit;
 				if let Some(displaced) = outputs.insert(commit, output_info) {
 					let duplicates = duplicate_wallet_outputs.entry(commit).or_default();
@@ -1889,8 +1884,6 @@ where
 			return Err(Error::Interrupted);
 		}
 
-		// Key: id + tx.parent_key_id
-		let mut transactions_id2uuid: HashMap<String, TxUuidPlus> = HashMap::new();
 		let mut not_confirmed_txs: usize = 0;
 
 		let mut non_uuid_tx_counter: u32 = 0;
@@ -1935,14 +1928,14 @@ where
 
 			let mut wtx = WalletTxInfo::new(uuid_plus, tx);
 
-			// A missing stored transaction is normal (e.g. no slate was ever saved);
-			// any other failure means the tx log and stored data disagree, so stop.
-			match wallet.get_stored_tx_by_uuid(&tx_uuid_str, false) {
-				Ok(transaction) => wtx.add_transaction(transaction),
-				Err(Error::TransactionNotFound(_)) => {}
-				Err(e) => return Err(e),
+			// A synthetic UUID is only a scan key. It cannot identify a stored file.
+			if wtx.tx_log.tx_slate_id.is_some() {
+				match wallet.get_stored_tx_by_uuid(&tx_uuid_str) {
+					Ok(transaction) => wtx.add_transaction(transaction),
+					Err(Error::TransactionNotFound(_)) => {}
+					Err(e) => return Err(e),
+				}
 			}
-			transactions_id2uuid.insert(wtx.tx_uuid.tx_id(), wtx.tx_uuid.clone());
 
 			transactions.insert(wtx.tx_uuid.clone(), wtx);
 		}
@@ -1954,12 +1947,12 @@ where
 		// Propagate tx to output mapping to outputs
 		for tx in transactions.values() {
 			// updated output vs Transactions mapping
-			for com in &tx.input_commit {
+			for com in tx.input_ids() {
 				if let Some(out) = outputs.get_mut(com) {
 					out.add_tx_input_uuid(&tx.tx_uuid);
 				}
 			}
-			for com in &tx.output_commit {
+			for com in tx.output_ids() {
 				if let Some(out) = outputs.get_mut(com) {
 					out.add_tx_output_uuid(&tx.tx_uuid);
 				}
@@ -2008,8 +2001,7 @@ where
 
 			// Validate kernels from transaction. Kernel are a source of truth
 			// Because of account transfer we might have 2 transactions with same kernel from the both sides.
-			let mut txkernel_to_txuuid: HashMap<ValidatedCommitment, Vec<TxUuidPlus>> =
-				HashMap::new();
+			let mut txkernel_to_txuuid: HashMap<Commitment, Vec<TxUuidPlus>> = HashMap::new();
 
 			for (tx_uuid, tx) in &mut transactions {
 				if let Some(excess) = &tx.tx_log.kernel_excess {
@@ -2241,7 +2233,7 @@ where
 				// Update transaction confirmation state, if kernel is found
 				for tx_kernel in b.kernels {
 					let excess: ValidatedCommitment = tx_kernel.excess.parse()?;
-					if let Some(tx_uuid_vec) = txkernel_to_txuuid.get(&excess) {
+					if let Some(tx_uuid_vec) = txkernel_to_txuuid.get(excess.as_ref()) {
 						for tx_uuid in tx_uuid_vec {
 							let tx = transactions.get_mut(tx_uuid).ok_or(Error::GenericError(
 								format!(
@@ -2271,15 +2263,6 @@ where
 					}
 				}
 			}
-			let mut should_self_spent = false;
-			let mut self_spent_amount = 0;
-			if let Some(conf) = replay_config {
-				if conf.replay_mitigation_flag {
-					should_self_spent = true;
-					self_spent_amount = conf.replay_mitigation_min_amount;
-				}
-			}
-
 			// Parse all node_outputs from the blocks and check ours the new ones...
 			let output_pair = identify_utxo_outputs(
 				secp,
@@ -2287,8 +2270,8 @@ where
 				&keychain,
 				node_outputs,
 				Some(end_height),
-				should_self_spent,
-				self_spent_amount,
+				replay_config.replay_mitigation_flag,
+				replay_config.replay_mitigation_min_amount,
 			)?;
 
 			chain_outs = output_pair.0;
@@ -2362,7 +2345,7 @@ where
 				pmmr_range.0,
 				PmmrEndExpectation::Exact(pmmr_range.1),
 				show_progress,
-				replay_config,
+				Some(replay_config.clone()),
 				status_callback,
 			)?;
 			chain_outs = chain_outs_pair.0;
@@ -2398,10 +2381,13 @@ where
 				return Err(Error::Interrupted);
 			}
 
-			// Validate kernels from transaction. Kernel are a source of truth
+			// A locally cancelled transaction can still be mined, and a reverted
+			// transaction can be mined again. Height zero means the inclusion
+			// height is unknown, so it cannot rule out a kernel lookup either.
 			let client = wallet.w2n_client().clone();
 			for tx in transactions.values_mut() {
-				if !(tx.tx_log.confirmed || tx.tx_log.is_cancelled_reverted())
+				if !tx.tx_log.confirmed
+					|| tx.tx_log.output_height == 0
 					|| tx.tx_log.output_height >= start_height
 					|| start_height < 2
 				{
@@ -2413,11 +2399,15 @@ where
 						continue;
 					}
 
-					if let Some(kernel) = &tx.tx_log.kernel_excess {
+					if let Some(excess) = tx.tx_log.kernel_excess {
+						let kernel = match tx.stored_kernel {
+							Some(kernel) if kernel.as_ref() == &excess => kernel,
+							_ => ValidatedCommitment::new(secp, excess)?,
+						};
 						// Note!!!! Test framework doesn't support None for params. So assuming that value must be provided
 						let start_height = cmp::max(start_height, 1); // API to tests don't support 0 or smaller
 						let res = client.get_kernel(
-							kernel,
+							&kernel,
 							Some(cmp::min(
 								start_height, // 1 is min supported value by API
 								cmp::max(
@@ -2431,7 +2421,7 @@ where
 
 						match res {
 							Some((txkernel, height, _mmr_index)) => {
-								if txkernel.excess.as_ref() != Some(kernel) {
+								if txkernel.excess != Some(kernel) {
 									return Err(Error::Node(format!(
 										"scan::validate_transactions, node returned a different kernel, requested_kernel={:?} returned_kernel={:?}",
 										kernel, txkernel.excess
@@ -2452,7 +2442,7 @@ where
 			let wallet_outputs_to_check: Vec<pedersen::Commitment> = outputs
 				.values()
 				.filter(|out| out.output.is_spendable())
-				.map(|out| out.commit.commitment())
+				.map(|out| out.commit)
 				.collect();
 
 			// Large output-detail queries take time. Chunk size is 200 ids.
@@ -2557,18 +2547,31 @@ where
 			}
 		}
 
+		if replay_config.replay_mitigation_flag {
+			candidates.extend(
+				chain_outs
+					.iter()
+					.filter(|out| out.value > replay_config.replay_mitigation_min_amount)
+					.map(|out| out.commit.commitment()),
+			);
+		}
+
 		// A transaction that lost its kernel after a reorg may have live inputs
 		// again. Only look up inputs belonging to this wallet.
-		let mut commits: HashSet<&ValidatedCommitment> = HashSet::new();
+		let mut commits: HashSet<&Commitment> = HashSet::new();
 		for tx in transactions.values() {
+			// Resolve spend index hits against the already loaded transactions.
+			if !candidates.is_empty() && tx.tx_log.tx_type.is_send() {
+				active_txs.insert((&tx.tx_log.parent_key_id, tx.tx_log.id), tx);
+			}
 			if tx.tx_log.confirmed && tx.kernel_validation == Some(false) {
-				commits.extend(&tx.input_commit);
+				commits.extend(tx.input_ids());
 			}
 		}
 		let wallet_outputs_to_check: Vec<pedersen::Commitment> = commits
 			.into_iter()
 			.filter(|commit| outputs.contains_key(*commit))
-			.map(ValidatedCommitment::commitment)
+			.copied()
 			.collect();
 		if !wallet_outputs_to_check.is_empty() {
 			let client = wallet.w2n_client().clone();
@@ -2578,7 +2581,7 @@ where
 			session.ensure_connection(&client, "Wallet scan locked-output validation")?;
 
 			for (commit, details) in active_commits {
-				let output = outputs.get_mut(&commit).ok_or(Error::GenericError(
+				let output = outputs.get_mut(commit.as_ref()).ok_or(Error::GenericError(
 					"Node return unknown commit value".to_string(),
 				))?;
 				output.at_chain = Some(true);
@@ -2595,8 +2598,7 @@ where
 		}
 	}
 
-	// The wallet cache uses hex keys. Reuse the same index for duplicate
-	// reconciliation and null-index checks, keeping the first scanned match.
+	// Use the first scanned match for duplicate reconciliation and null-index checks.
 	let mut scanned_outputs = HashMap::new();
 	for out in chain_outs.iter().chain(&self_spend_candidate_list) {
 		scanned_outputs.entry(out.commit).or_insert(out);
@@ -2627,7 +2629,7 @@ where
 				&& (out.output.is_spendable()
 					|| (out.output.is_coinbase && out.output.height <= end_height))
 		})
-		.map(|out| out.commit.commitment())
+		.map(|out| out.commit)
 		.collect();
 	let client = wallet.w2n_client().clone();
 	for chunk in to_check.chunks(100) {
@@ -2649,6 +2651,22 @@ where
 				}
 			}
 		}
+	}
+
+	session.verify_anchor(wallet.w2n_client(), "Wallet scan")?;
+	// History can establish a replay immediately, independently of the height
+	// tolerance. Verify only indexed spends for eligible unspent outputs.
+	if !candidates.is_empty() {
+		let confirmed = wallet.confirmed_spends(&candidates, &|parent, id, input| {
+			active_txs
+				.get(&(parent, id))
+				.map(|tx| tx.confirms_spend(input))
+		})?;
+		self_spend_candidate_list.extend(take_transaction_history_replay_candidates(
+			&mut chain_outs,
+			&confirmed,
+			&replay_config,
+		));
 	}
 
 	// Do not self-spend while this function still owns a snapshot of the old
@@ -2727,8 +2745,8 @@ fn reconcile_duplicate_wallet_outputs<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
 	secp: &Secp256k1,
 	keychain_mask: Option<&SecretKey>,
-	outputs: &mut HashMap<ValidatedCommitment, WalletOutputInfo>,
-	duplicate_wallet_outputs: HashMap<ValidatedCommitment, Vec<OutputData>>,
+	outputs: &mut HashMap<Commitment, WalletOutputInfo>,
+	duplicate_wallet_outputs: HashMap<Commitment, Vec<OutputData>>,
 	scanned_outputs: &HashMap<ValidatedCommitment, &OutputResult>,
 	session: &NodeReadSession,
 ) -> Result<(), Error>
@@ -2748,7 +2766,7 @@ where
 		let live_position = match scanned_outputs.get(&commit) {
 			Some(output) => Some((output.height, output.mmr_index)),
 			None => {
-				let live = node_client.get_outputs_from_node(&[commit.commitment()])?;
+				let live = node_client.get_outputs_from_node(&[commit])?;
 				session
 					.ensure_connection(&node_client, "Wallet duplicate output reconciliation")?;
 				live.values()
@@ -2944,42 +2962,21 @@ where
 	);
 
 	// Collect the data form the chain and from the wallet
-	let replay_config = get_replay_config(wallet.get_context_id());
-	let (mut outputs, mut chain_outs, mut transactions, mut replay_candidates) =
-		get_wallet_and_chain_data(
-			wallet,
-			secp,
-			keychain_mask.clone(),
-			start_height,
-			tip_height,
-			show_progress,
-			status_callback,
-			do_full_outputs_refresh,
-			Some(replay_config.clone()),
-			session,
-		)?;
-	session.verify_anchor(wallet.w2n_client(), "Wallet scan")?;
-
-	// Height-based replay detection deliberately trusts the configured node's
-	// inclusion height and may therefore authorize a defensive self-spend. This
-	// is the wallet's explicit deployment model: users are expected to connect
-	// to their own trusted private node. Wallets which still have transaction
-	// history add a second, immediate signal: a currently unspent commitment was
-	// already consumed by a transaction whose kernel remains on this chain.
-	// This path deliberately does not use the two-day build-height tolerance.
-	let confirmed_history_spends = if replay_config.replay_mitigation_flag {
-		collect_transaction_history_spends(wallet, &transactions)?
-	} else {
-		HashSet::new()
-	};
-	replay_candidates.append(&mut take_transaction_history_replay_candidates(
-		&mut chain_outs,
-		&confirmed_history_spends,
-		&replay_config,
-	));
-	let replay_candidate_commits: HashSet<&ValidatedCommitment> = replay_candidates
+	let context_id = wallet.get_context_id();
+	let (mut outputs, chain_outs, mut transactions, replay_candidates) = get_wallet_and_chain_data(
+		wallet,
+		secp,
+		keychain_mask.clone(),
+		start_height,
+		tip_height,
+		show_progress,
+		status_callback,
+		do_full_outputs_refresh,
+		session,
+	)?;
+	let replay_candidate_commits: HashSet<&Commitment> = replay_candidates
 		.iter()
-		.map(|candidate| &candidate.commit)
+		.map(|candidate| candidate.commit.as_ref())
 		.collect();
 	// A posted self-spend is not resolved until the replayed commitment is
 	// removed from the chain UTXO set. Keep every unresolved candidate inside
@@ -3013,11 +3010,10 @@ where
 		}
 	}*/
 
-	// It is a safe height, we can't rollback there at node level. A young chain
-	// intentionally clamps the additional two-day archive margin to genesis.
-	let archive_height = global::PibdArchive::Current
-		.height(wallet.get_context_id(), tip_height)
-		.saturating_sub(DAY_HEIGHT * 2);
+	// Keep the node's entire rewind window active.
+	// A younger chain has no blocks below the archive horizon.
+	let archive_height =
+		tip_height.saturating_sub(u64::from(global::cut_through_horizon(context_id)));
 
 	// Validated outputs states against the chain
 	let mut found_parents: HashMap<Identifier, u32> = HashMap::new();
@@ -3047,7 +3043,7 @@ where
 	// Checking for output to transaction mapping. We don't want to see active outputs without trsansaction or with cancelled transactions
 	// we might unCancel transaction if output was found but all mapped transactions are cancelled (user just a cheater)
 	let duplicated_coinbase_txs = validate_outputs_ownership(
-		wallet.get_context_id(),
+		context_id,
 		wallet.w2n_client(),
 		&mut outputs,
 		&mut transactions,
@@ -3074,8 +3070,7 @@ where
 				&& tx.tx_log.tx_type == TxLogEntryType::TxSent
 				&& active_receiver_uuids.contains(tx.tx_uuid.uuid_str.as_str())
 				&& tx
-					.input_commit
-					.iter()
+					.input_ids()
 					.any(|commit| replay_candidate_commits.contains(commit))
 		})
 		.map(|tx| tx.tx_uuid.uuid_str.clone())
@@ -3146,89 +3141,41 @@ where
 		batch.commit()?;
 	}
 
-	// Cancel any cancellable transactions with an expired TTL
-	// We need to do that at the end when all scan data is updated and written. Otherwise data can be overwritten on updates
-	{
-		// The four-day filter only bounds which *confirmed* entries are loaded;
-		// the TTL loop below skips those anyway, so the reference height cannot
-		// affect cancellation outcomes (see the doc on updater::retrieve_txs).
-		// The scan anchor is passed simply because it is already validated and
-		// avoids a redundant node round-trip — and its failure mode — at the
-		// end of an otherwise completed scan.
-		let transactions = updater::retrieve_txs(
+	// Pending transactions always stay in the active scan. Use the reconciled
+	// entries after commit so scan writes cannot overwrite a cancellation.
+	let mut expired: Vec<&TxLogEntry> = transactions
+		.values()
+		.map(|tx| &tx.tx_log)
+		.filter(|entry| entry.is_ttl_expired(tip_height))
+		.collect();
+	// Preserve creation order within each group, with legacy entries last.
+	expired.sort_by_key(|entry| (entry.tx_slate_id.is_none(), entry.creation_ts));
+	let mut seen_slate_ids: HashSet<Uuid> = HashSet::new();
+	for entry in expired {
+		// Cancel both sides of a self-send in one batch, even across accounts.
+		let (parent, id) = match entry.tx_slate_id {
+			Some(uuid) if !seen_slate_ids.insert(uuid) => continue,
+			Some(_) => (None, None),
+			None => (Some(&entry.parent_key_id), Some(entry.id)),
+		};
+		if let Err(e) = tx::cancel_selected_tx(
 			wallet,
+			secp,
 			keychain_mask,
-			None,
-			None,
-			None,
-			None,
-			false,
-			None,
-			None,
-			Some(session.anchor.height),
-		)?;
-
-		let mut seen_slate_ids = HashSet::new();
-		let mut expired_slate_ids = Vec::new();
-		let mut expired_without_slate = Vec::new();
-		for tx_log in &transactions {
-			if tx_log.confirmed || tx_log.is_cancelled_reverted() {
-				continue;
-			}
-
-			if let Some(h) = tx_log.ttl_cutoff_height {
-				if tip_height >= h {
-					match tx_log.tx_slate_id {
-						Some(slate_id) if seen_slate_ids.insert(slate_id) => {
-							expired_slate_ids.push(slate_id)
-						}
-						Some(_) => {}
-						None => {
-							expired_without_slate.push((tx_log.parent_key_id.clone(), tx_log.id))
-						}
-					}
-				}
-			}
-		}
-
-		// A slate UUID is the logical transaction identity and can be shared by
-		// several log entries (including entries in different accounts). Select the
-		// whole group once so tx::cancel_tx stages it through one backend batch.
-		// Legacy entries without a slate UUID remain independent ID-scoped groups.
-		//
-		// TTL cancellation is best-effort housekeeping, not part of scan success.
-		// The reconciled scan state has already been committed above, so a failure
-		// to cancel one expired transaction does not invalidate the scan. Log the
-		// failure, report it through the optional status callback, and continue; a
-		// later scan can retry the still-active expired transaction.
-		for slate_id in expired_slate_ids {
-			if let Err(e) = tx::cancel_tx(wallet, secp, keychain_mask, None, None, Some(slate_id)) {
-				let msg = format!(
-					"Unable to cancel TTL expired transaction {} because of error: {}",
-					slate_id, e
-				);
-				warn!("{}", msg);
-				send_status(status_callback, StatusMessage::Warning(msg));
-			}
-		}
-
-		for (parent_key_id, tx_id) in expired_without_slate {
-			if let Err(e) = tx::cancel_tx(
-				wallet,
-				secp,
-				keychain_mask,
-				Some(&parent_key_id),
-				Some(tx_id),
-				None,
-			) {
-				let msg = format!(
-					"Unable to cancel TTL expired transaction {} because of error: {}",
-					Uuid::nil(),
-					e
-				);
-				warn!("{}", msg);
-				send_status(status_callback, StatusMessage::Warning(msg));
-			}
+			parent,
+			id,
+			entry.tx_slate_id,
+			Some(tip_height),
+		) {
+			// The scan has committed. Report the failure and retry on a later scan.
+			let target = match entry.tx_slate_id {
+				Some(uuid) => uuid.to_string(),
+				None => format!("{}/{}", entry.parent_key_id, entry.id),
+			};
+			let msg =
+				format!("Unable to cancel TTL expired transaction {target} because of error: {e}");
+			warn!("{}", msg);
+			send_status(status_callback, StatusMessage::Warning(msg));
 		}
 	}
 
@@ -3269,7 +3216,7 @@ fn validate_outputs<'a, T: ?Sized, C, K>(
 	keychain_mask: Option<&SecretKey>,
 	start_height: u64,
 	chain_outs: &Vec<OutputResult>,
-	outputs: &mut HashMap<ValidatedCommitment, WalletOutputInfo>,
+	outputs: &mut HashMap<Commitment, WalletOutputInfo>,
 	transaction: &HashMap<TxUuidPlus, WalletTxInfo>,
 	found_parents: &mut HashMap<Identifier, u32>,
 	session: &NodeReadSession,
@@ -3306,7 +3253,7 @@ where
 	for ch_out in chain_outs {
 		let commit = ch_out.commit;
 
-		match outputs.get_mut(&commit) {
+		match outputs.get_mut(commit.as_ref()) {
 			Some(w_out) => {
 				// w_out - is wallet outputs that match chain output ch_out.
 				// It is mean that w_out does exist at the chain (confirmed) and doing well
@@ -3327,7 +3274,7 @@ where
 				if reconcile_wallet_output_parent(
 					&mut w_out.output,
 					&recovered_parent,
-					&ch_out.commit,
+					ch_out.commit.as_ref(),
 					&output_creators,
 					transaction,
 				) {
@@ -3436,8 +3383,8 @@ where
 fn validate_transactions(
 	client: &impl NodeClient,
 	transactions: &mut HashMap<TxUuidPlus, WalletTxInfo>,
-	outputs: &HashMap<ValidatedCommitment, WalletOutputInfo>,
-	replay_candidate_commits: &HashSet<&ValidatedCommitment>,
+	outputs: &HashMap<Commitment, WalletOutputInfo>,
+	replay_candidate_commits: &HashSet<&Commitment>,
 	session: &NodeReadSession,
 ) -> Result<(), Error> {
 	for tx_info in transactions.values_mut() {
@@ -3600,7 +3547,7 @@ fn canonical_coinbase_transaction(
 fn validate_outputs_ownership(
 	context_id: u32,
 	client: &impl NodeClient,
-	outputs: &mut HashMap<ValidatedCommitment, WalletOutputInfo>,
+	outputs: &mut HashMap<Commitment, WalletOutputInfo>,
 	transactions: &mut HashMap<TxUuidPlus, WalletTxInfo>,
 	session: &NodeReadSession,
 ) -> Result<Vec<TxLogEntry>, Error> {
@@ -3784,7 +3731,7 @@ fn validate_outputs_ownership(
 
 // Delete any unconfirmed outputs (requested by user), unlock any locked outputs and delete (cancel) associated transactions
 fn delete_unconfirmed(
-	outputs: &mut HashMap<ValidatedCommitment, WalletOutputInfo>,
+	outputs: &mut HashMap<Commitment, WalletOutputInfo>,
 	transactions: &mut HashMap<TxUuidPlus, WalletTxInfo>,
 	protected_tx_uuids: &HashSet<String>,
 ) -> Result<(), Error> {
@@ -3894,9 +3841,8 @@ struct OutputConsistencyEvidence {
 
 fn collect_output_consistency_evidence<'a>(
 	transactions: impl IntoIterator<Item = &'a WalletTxInfo>,
-) -> HashMap<&'a ValidatedCommitment, OutputConsistencyEvidence> {
-	let mut evidence_by_commit: HashMap<&ValidatedCommitment, OutputConsistencyEvidence> =
-		HashMap::new();
+) -> HashMap<&'a Commitment, OutputConsistencyEvidence> {
+	let mut evidence_by_commit: HashMap<&Commitment, OutputConsistencyEvidence> = HashMap::new();
 
 	for tx_info in transactions {
 		if tx_info.tx_log.is_cancelled_reverted() {
@@ -3904,14 +3850,14 @@ fn collect_output_consistency_evidence<'a>(
 		}
 
 		if tx_info.tx_log.confirmed {
-			for commit in tx_info.input_commit.iter().chain(&tx_info.output_commit) {
+			for commit in tx_info.input_ids().chain(tx_info.output_ids()) {
 				evidence_by_commit
 					.entry(commit)
 					.or_default()
 					.has_confirmed_reference = true;
 			}
 		} else {
-			for commit in &tx_info.output_commit {
+			for commit in tx_info.output_ids() {
 				evidence_by_commit
 					.entry(commit)
 					.or_default()
@@ -3925,13 +3871,11 @@ fn collect_output_consistency_evidence<'a>(
 
 // Reconcile each output after validating the transaction and its kernel.
 fn validate_consistancy(
-	outputs: &mut HashMap<ValidatedCommitment, WalletOutputInfo>,
+	outputs: &mut HashMap<Commitment, WalletOutputInfo>,
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 ) {
-	// Self-send records can share the complete stored transaction while their
-	// account-local kernel validation results differ. Reconcile each commitment
-	// once so HashMap iteration order cannot decide its final state. A confirmed
-	// reference is stronger evidence than an unconfirmed creator reference.
+	// A commitment can occur in multiple logs. Reconcile it once so a confirmed
+	// reference takes precedence regardless of iteration order.
 	for (commit, evidence) in collect_output_consistency_evidence(transactions.values()) {
 		if let Some(out) = outputs.get_mut(commit) {
 			if evidence.has_confirmed_reference
@@ -3956,33 +3900,30 @@ fn validate_consistancy(
 
 fn can_archive_unchanged_transaction(
 	tx: &WalletTxInfo,
-	outputs: &HashMap<ValidatedCommitment, WalletOutputInfo>,
+	outputs: &HashMap<Commitment, WalletOutputInfo>,
 	tx_time_to_archive: &chrono::DateTime<Utc>,
 	archive_height: u64,
 ) -> bool {
+	// Before locking, a pending send can have a signing context but no
+	// commitments. It must remain available for finalization or cancellation.
+	if tx.tx_log.is_pending() {
+		return false;
+	}
+
 	let below_archive_horizon = if tx.tx_log.output_height == 0 {
 		&tx.tx_log.creation_ts < tx_time_to_archive
 	} else {
 		tx.tx_log.output_height < archive_height
 	};
 
-	if !below_archive_horizon
-		|| tx
-			.output_commit
-			.iter()
-			.any(|commit| outputs.contains_key(commit))
-	{
+	if !below_archive_horizon || tx.output_ids().any(|commit| outputs.contains_key(commit)) {
 		return false;
 	}
 
 	// A cancelled/reverted transaction no longer reserves its former inputs.
 	// Every other input relationship must disappear from the live namespace
 	// before the transaction can move out of the mutable scan set.
-	tx.tx_log.is_cancelled_reverted()
-		|| tx
-			.input_commit
-			.iter()
-			.all(|commit| !outputs.contains_key(commit))
+	tx.tx_log.is_cancelled_reverted() || tx.input_ids().all(|commit| !outputs.contains_key(commit))
 }
 
 // Bound copy-on-write pressure so Store::batch_write can grow LMDB between
@@ -4058,7 +3999,7 @@ fn store_transactions_outputs<'a, T: ?Sized, C, K>(
 	secp: &Secp256k1,
 	keychain_mask: Option<&SecretKey>,
 	chain_outs: &[OutputResult],
-	outputs: &mut HashMap<ValidatedCommitment, WalletOutputInfo>,
+	outputs: &mut HashMap<Commitment, WalletOutputInfo>,
 	tip_height: u64, // tip
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 	duplicated_coinbase_txs: &[TxLogEntry],
@@ -4071,14 +4012,13 @@ where
 	K: Keychain + 'a,
 {
 	let node_client = wallet.w2n_client().clone();
-	// This time is secondary, used if TX output_height is not defined
 	let archive_reference_time = Utc::now();
 	let tx_time_to_archive = archive_reference_time
-		.checked_sub_signed(Duration::days(5))
+		.checked_sub_signed(TX_ARCHIVE_AGE)
 		.ok_or_else(|| {
 			Error::DataOverflow(format!(
-				"scan::store_transactions_outputs, transaction archive time overflow, reference_time={} archive_age_days=5",
-				archive_reference_time
+				"scan::store_transactions_outputs, transaction archive time overflow, reference_time={} archive_age_seconds={}",
+				archive_reference_time, TX_ARCHIVE_AGE.num_seconds()
 			))
 		})?;
 
@@ -4098,9 +4038,6 @@ where
 				&tx_time_to_archive,
 				archive_height,
 			) {
-				// Archive only when no live wallet output remains and no nonterminal
-				// input still reserves funds. Pending no-change sends have no wallet-owned
-				// output, but their locked inputs must continue to reserve the funds.
 				batch.archive_transaction(&tx.tx_log)?;
 			} else {
 				return Ok(false);
@@ -4111,7 +4048,7 @@ where
 
 	// Restored outputs have already been saved. A stale record at the same
 	// physical key must never overwrite or delete that proof-derived replacement.
-	let mut chain_slots: HashMap<(Identifier, Option<u64>), ValidatedCommitment> = outputs
+	let mut chain_slots: HashMap<(Identifier, Option<u64>), Commitment> = outputs
 		.values()
 		.filter(|out| out.at_chain == Some(true))
 		.map(|out| {
@@ -4121,11 +4058,12 @@ where
 			)
 		})
 		.collect();
-	chain_slots.extend(
-		chain_outs
-			.iter()
-			.map(|out| ((out.key_id.clone(), Some(out.mmr_index)), out.commit)),
-	);
+	chain_slots.extend(chain_outs.iter().map(|out| {
+		(
+			(out.key_id.clone(), Some(out.mmr_index)),
+			out.commit.commitment(),
+		)
+	}));
 	// Choose deletions before saving updates: changing an absent coinbase's
 	// status during this scan must not postpone its removal until the next scan.
 	let mut remove = HashSet::new();
@@ -4313,11 +4251,11 @@ where
 			session.ensure_connection(&node_client, "Wallet output storage")?;
 			t.update_confirmation_ts(hdr_info.confirmed_time)?;
 			// calculate kernel excess for coinbase
-			let commit = w_out.commit;
+			secp.validate_commitment(&w_out.commit)?;
 			let over_commit = secp.commit_value(w_out.output.value)?;
-			t.output_commits = vec![commit];
-			let excess = secp.commit_sum(vec![commit.commitment()], vec![over_commit])?;
-			t.kernel_excess = Some(ValidatedCommitment::new(secp, excess)?);
+			t.output_commits = vec![w_out.commit];
+			let excess = secp.commit_sum(vec![w_out.commit], vec![over_commit])?;
+			t.kernel_excess = Some(excess);
 			t.kernel_lookup_min_height = Some(w_out.output.height);
 			w_out.output.tx_log_entry = Some(output_log_id);
 
@@ -4355,14 +4293,14 @@ enum NonKernelTransactionEvidence {
 
 fn non_kernel_transaction_evidence(
 	tx_info: &WalletTxInfo,
-	outputs: &HashMap<ValidatedCommitment, WalletOutputInfo>,
-	replay_candidate_commits: &HashSet<&ValidatedCommitment>,
+	outputs: &HashMap<Commitment, WalletOutputInfo>,
+	replay_candidate_commits: &HashSet<&Commitment>,
 ) -> NonKernelTransactionEvidence {
 	// A mapped input which is currently in the UTXO set proves that this
 	// transaction is not its current spender. Known replay candidates are the
 	// exception: their earlier spending transaction deliberately remains the
 	// history proof used to create protection when no active spend exists.
-	let has_live_non_replay_input = tx_info.input_commit.iter().any(|commit| {
+	let has_live_non_replay_input = tx_info.input_ids().any(|commit| {
 		!replay_candidate_commits.contains(commit)
 			&& outputs
 				.get(commit)
@@ -4375,7 +4313,7 @@ fn non_kernel_transaction_evidence(
 	// Only current-chain presence is positive confirmation evidence. In
 	// particular, a stale Spent or Locked status must not newly confirm a legacy
 	// transaction whose kernel is unavailable.
-	let has_live_output = tx_info.output_commit.iter().any(|commit| {
+	let has_live_output = tx_info.output_ids().any(|commit| {
 		outputs
 			.get(commit)
 			.is_some_and(|output| output.at_chain == Some(true))
@@ -4384,7 +4322,7 @@ fn non_kernel_transaction_evidence(
 		return NonKernelTransactionEvidence::Confirmed;
 	}
 
-	let has_unconfirmed_output = tx_info.output_commit.iter().any(|commit| {
+	let has_unconfirmed_output = tx_info.output_ids().any(|commit| {
 		outputs.get(commit).is_some_and(|output| {
 			matches!(
 				output.output.status,
@@ -4402,8 +4340,8 @@ fn non_kernel_transaction_evidence(
 fn update_non_kernel_transaction(
 	client: &impl NodeClient,
 	tx_info: &mut WalletTxInfo,
-	outputs: &HashMap<ValidatedCommitment, WalletOutputInfo>,
-	replay_candidate_commits: &HashSet<&ValidatedCommitment>,
+	outputs: &HashMap<Commitment, WalletOutputInfo>,
+	replay_candidate_commits: &HashSet<&Commitment>,
 	session: &NodeReadSession,
 ) -> Result<(), Error> {
 	// A live receipt supplies its own confirmation height even with incomplete local history.
@@ -4506,7 +4444,7 @@ where
 // Report to user about transactions that point to the same output.
 fn report_transaction_collision(
 	context_id: u32,
-	commit: &ValidatedCommitment,
+	commit: &Commitment,
 	tx_uuid: &HashSet<TxUuidPlus>,
 	transactions: &HashMap<TxUuidPlus, WalletTxInfo>,
 	inputs: bool,
@@ -4784,7 +4722,77 @@ mod scan_consistency_tests {
 	}
 
 	#[test]
-	fn parallel_output_scans_match_serial_and_reject_corruption() -> Result<(), Error> {
+	fn scan_reuses_workers_across_pages_and_preserves_order() -> Result<(), Error> {
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let context_id = allocate_new_context(ChainTypes::Floonet, None, None)
+			.map_err(|e| Error::GenericError(e.to_string()))?;
+		let caller = std::thread::current().id();
+		let template = node_output(1, 0);
+		let page = |size: usize| {
+			let mut outputs = vec![template; size];
+			for (index, output) in outputs.iter_mut().enumerate() {
+				output.4 = index as u64;
+			}
+			outputs
+		};
+		let result = with_output_workers(
+			&mut secp,
+			context_id,
+			3,
+			|_, chunk| {
+				assert_eq!(global::get_chain_type(context_id), ChainTypes::Floonet);
+				Ok((std::thread::current().id(), chunk[0].4, chunk.len()))
+			},
+			|process| {
+				let first = process(page(128))?;
+				let a = first[0].0;
+				let b = first[1].0;
+				assert_ne!(a, b);
+				assert_ne!(caller, a);
+				assert_eq!(first, vec![(a, 0, 64), (b, 64, 64)]);
+				assert_eq!(process(page(1))?, vec![(caller, 0, 1)]);
+				let larger = process(page(193))?;
+				let c = larger[2].0;
+				assert_ne!(a, c);
+				assert_ne!(b, c);
+				assert_eq!(larger, vec![(a, 0, 65), (b, 65, 65), (c, 130, 63)]);
+				assert_eq!(process(page(128))?, first);
+				Ok(())
+			},
+		);
+		release_context(context_id).map_err(|e| Error::GenericError(e.to_string()))?;
+		result
+	}
+
+	#[test]
+	fn scan_returns_the_original_worker_error_on_a_later_page() -> Result<(), Error> {
+		let mut secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let context_id = allocate_new_context(ChainTypes::Floonet, None, None)
+			.map_err(|e| Error::GenericError(e.to_string()))?;
+		let mut page = vec![node_output(1, 0); 128];
+		let result = with_output_workers(
+			&mut secp,
+			context_id,
+			2,
+			|_, chunk| {
+				if chunk[0].4 == 1 {
+					return Err(Error::Interrupted);
+				}
+				Ok(chunk.len())
+			},
+			|process| {
+				assert_eq!(process(page.clone())?, vec![64, 64]);
+				page[64].4 = 1;
+				process(page)
+			},
+		);
+		release_context(context_id).map_err(|e| Error::GenericError(e.to_string()))?;
+		assert!(matches!(result, Err(Error::Interrupted)));
+		Ok(())
+	}
+
+	#[test]
+	fn parallel_output_scans_match_serial_and_reject_corrupt_matches() -> Result<(), Error> {
 		let context_id = allocate_new_context(ChainTypes::Floonet, None, None)
 			.map_err(|e| Error::GenericError(e.to_string()))?;
 		let result = (|| {
@@ -4897,19 +4905,15 @@ mod scan_consistency_tests {
 			);
 			let mut view_outputs = outputs.clone();
 			view_outputs[0].2 = true;
-			let serial_view = identify_rewind_hash_outputs_serial(
-				&mut secp,
-				context_id,
-				&rewind_hash,
-				&view_outputs,
-			)?;
+			let scan_view = |secp: &mut Secp256k1, chunk: &[NodeOutput]| {
+				identify_rewind_hash_outputs_serial(secp, context_id, &rewind_hash, chunk)
+			};
+			let serial_view = scan_view(&mut secp, &view_outputs)?;
 			let parallel_view: Vec<ViewWalletOutputResult> =
-				process_output_chunks(&mut secp, context_id, &view_outputs, |secp, chunk| {
-					identify_rewind_hash_outputs_serial(secp, context_id, &rewind_hash, chunk)
-				})?
-				.into_iter()
-				.flatten()
-				.collect();
+				process_output_chunks(&mut secp, context_id, view_outputs, scan_view)?
+					.into_iter()
+					.flatten()
+					.collect();
 			let summarize_view = |results: &[ViewWalletOutputResult]| {
 				results
 					.iter()
@@ -4934,16 +4938,55 @@ mod scan_consistency_tests {
 			);
 			assert_eq!(summarize_view(&serial_view), summarize_view(&parallel_view));
 
-			// Corrupt an unowned proof in a later worker. Earlier matches must not
-			// escape as partial success, even though that proof would not rewind.
+			// A nonmatching proof is skipped without verification in both scans.
 			outputs[201].1.proof[31] ^= 1;
-			assert!(
-				process_output_chunks(&mut secp, context_id, &outputs, |secp, chunk| {
-					identify_rewind_hash_outputs_serial(secp, context_id, &rewind_hash, chunk)
-				})
-				.is_err()
+			let skipped = identify_utxo_outputs(
+				&mut secp,
+				context_id,
+				&keychain,
+				outputs.clone(),
+				None,
+				true,
+				0,
+			)?;
+			assert_eq!(summarize(&skipped.0), summarize(&serial.0));
+			assert_eq!(summarize(&skipped.1), summarize(&serial.1));
+			let mut skipped_view = outputs.clone();
+			skipped_view[0].2 = true;
+			assert_eq!(
+				summarize_view(&scan_view(&mut secp, &skipped_view)?),
+				summarize_view(&serial_view)
 			);
-			assert!(
+
+			// Truncated proofs must fail even when the viewing key does not match.
+			let mut truncated = templates[1];
+			let last_byte = secp::constants::SINGLE_BULLET_PROOF_SIZE - 1;
+			truncated.1 = pedersen::RangeProof::from_bytes(&truncated.1.proof[..last_byte])?;
+			assert!(matches!(
+				scan_view(&mut secp, &[truncated]),
+				Err(Error::Secp(_))
+			));
+			assert!(matches!(
+				identify_utxo_outputs_serial(
+					&mut secp,
+					context_id,
+					&keychain,
+					&[truncated],
+					None,
+					false,
+					0
+				),
+				Err(Error::Secp(_))
+			));
+
+			// A matching proof that rewinds but fails verification in a later
+			// worker must abort the scan without returning partial results.
+			outputs[200].1.proof[last_byte] ^= 1;
+			assert!(matches!(
+				process_output_chunks(&mut secp, context_id, outputs.clone(), scan_view),
+				Err(Error::Secp(_))
+			));
+			assert!(matches!(
 				identify_utxo_outputs(
 					&mut secp,
 					context_id,
@@ -4952,14 +4995,12 @@ mod scan_consistency_tests {
 					None,
 					false,
 					0
-				)
-				.is_err()
-			);
+				),
+				Err(Error::Secp(_))
+			));
 			interrupt_scan(context_id)?;
 			assert!(matches!(
-				process_output_chunks(&mut secp, context_id, &outputs, |secp, chunk| {
-					identify_rewind_hash_outputs_serial(secp, context_id, &rewind_hash, chunk)
-				}),
+				process_output_chunks(&mut secp, context_id, outputs.clone(), scan_view),
 				Err(Error::Interrupted)
 			));
 			assert!(matches!(
@@ -5129,7 +5170,7 @@ mod scan_consistency_tests {
 
 	fn node_output(tag: u8, mmr_index: u64) -> NodeOutput {
 		(
-			test_commitment(tag),
+			test_commitment(tag).try_into().unwrap(),
 			pedersen::RangeProof::zero(),
 			false,
 			1,
@@ -5317,23 +5358,35 @@ mod scan_consistency_tests {
 		output.key_id = key_id.clone();
 		output.value = 42;
 
-		let expected: ValidatedCommitment = keychain
+		let expected = keychain
 			.commit(&secp, output.value, &key_id, SwitchCommitmentType::Regular)
-			.expect("test commitment should derive")
-			.try_into()
-			.unwrap();
+			.expect("test commitment should derive");
 		let (commit, repaired) = ensure_output_cached_commit(&secp, &keychain, &mut output)
 			.expect("scan should derive a missing commitment");
-
 		assert!(repaired);
 		assert_eq!(commit, expected);
 		assert_eq!(output.commit, Some(expected));
+		assert_eq!(
+			ensure_output_cached_commit(&secp, &keychain, &mut output).unwrap(),
+			(expected, false)
+		);
+	}
 
-		let (cached_commit, repaired_again) =
-			ensure_output_cached_commit(&secp, &keychain, &mut output)
-				.expect("the cached commitment should remain usable");
-		assert!(!repaired_again);
-		assert_eq!(cached_commit, expected);
+	#[test]
+	fn scan_matches_stored_identifiers_without_curve_validation() {
+		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
+		let keychain = ExtKeychain::from_seed(&secp, &[1_u8; 32], true).unwrap();
+		let mut output = coinbase_output(None);
+		let invalid = Commitment([0xff; 33]);
+		output.commit = Some(invalid);
+		assert_eq!(
+			ensure_output_cached_commit(&secp, &keychain, &mut output).unwrap(),
+			(invalid, false)
+		);
+		assert!(ValidatedCommitment::new(&secp, invalid).is_err());
+		// An explicit derivation still returns the keychain's verified point.
+		let derived: ValidatedCommitment = output.commitment_id(&secp, &keychain).unwrap();
+		assert_ne!(derived.commitment(), invalid);
 	}
 
 	#[test]
@@ -5352,9 +5405,44 @@ mod scan_consistency_tests {
 		assert_eq!(canonical.id, 1);
 	}
 
-	fn test_commitment(tag: u8) -> ValidatedCommitment {
+	fn test_commitment(tag: u8) -> Commitment {
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		ValidatedCommitment::new(&secp, secp.commit_value(u64::from(tag) + 1).unwrap()).unwrap()
+		secp.commit_value(u64::from(tag) + 1).unwrap()
+	}
+
+	#[test]
+	fn scan_uses_stored_inputs_without_changing_indexed_spend_history() {
+		let mut bytes = [0xff; 33];
+		bytes[0] = 8;
+		let invalid = Commitment(bytes);
+		assert!(ValidatedCommitment::try_from(invalid).is_err());
+		let mut tx_log = TxLogEntry::new(Identifier::zero(), TxLogEntryType::TxSent, 7);
+		let uuid = TxUuidPlus::new("test".into(), 7, "parent".into());
+		tx_log.output_commits.push(invalid);
+		tx_log.num_inputs = 1;
+		tx_log.input_commits.push(invalid);
+		let mut info = WalletTxInfo::new(uuid, tx_log);
+		let stored = test_commitment(23);
+		let tx = Transaction::empty()
+			.with_commit_input(0, stored.try_into().unwrap())
+			.unwrap();
+		info.add_transaction(tx);
+		let ids: HashSet<Commitment> = info.input_ids().copied().collect();
+		assert_eq!(ids, HashSet::from([invalid, stored]));
+		assert!(info.output_ids().any(|id| id == &invalid));
+		assert_eq!(info.tx_log.input_commits, vec![invalid]);
+		info.kernel_validation = Some(true);
+		assert!(info.confirms_spend(&invalid));
+		assert!(!info.confirms_spend(&stored));
+		info.tx_log.input_commits.clear();
+		assert!(!info.confirms_spend(&stored));
+		info.kernel_validation = Some(false);
+		let transactions = HashMap::from([(info.tx_uuid.clone(), info)]);
+		assert_eq!(
+			select_active_output_spender_log_id(&transactions, &Identifier::zero(), &stored)
+				.unwrap(),
+			Some(7)
+		);
 	}
 
 	fn test_wallet_tx(
@@ -5362,7 +5450,7 @@ mod scan_consistency_tests {
 		id: u32,
 		uuid: &str,
 		tx_type: TxLogEntryType,
-		owned_outputs: Vec<ValidatedCommitment>,
+		owned_outputs: Vec<Commitment>,
 	) -> (TxUuidPlus, WalletTxInfo) {
 		let mut tx_log = TxLogEntry::new(parent.clone(), tx_type, id);
 		tx_log.output_commits = owned_outputs;
@@ -5396,7 +5484,7 @@ mod scan_consistency_tests {
 				1,
 				"shared-uuid",
 				TxLogEntryType::TxReceived,
-				vec![commit_value(tag)],
+				vec![commit_value(tag).commitment()],
 			)
 			.1
 		};
@@ -5405,17 +5493,26 @@ mod scan_consistency_tests {
 		let mut unrelated = receive(3);
 		unrelated.add_transaction(tx.clone());
 		assert!(unrelated.tx_log.kernel_excess.is_none());
-		assert_eq!(unrelated.output_commit, unrelated.owned_output_commit);
+		assert_eq!(
+			unrelated.tx_log.output_commits,
+			vec![commit_value(3).commitment()]
+		);
+		assert!(unrelated.stored_inputs.is_empty());
+		assert!(unrelated.stored_outputs.is_empty());
+		assert!(unrelated.stored_kernel.is_none());
 
 		// Preserve an independent receiver kernel even when the file is unrelated.
 		let mut independent = receive(3);
-		independent.tx_log.kernel_excess = Some(commit_value(4));
+		independent.tx_log.kernel_excess = Some(commit_value(4).commitment());
 		independent.add_transaction(tx.clone());
-		assert_eq!(independent.tx_log.kernel_excess, Some(commit_value(4)));
+		assert_eq!(
+			independent.tx_log.kernel_excess,
+			Some(commit_value(4).commitment())
+		);
 		assert!(!independent.updated);
 
 		// Repair an active record that already inherited the wrong kernel.
-		unrelated.tx_log.kernel_excess = kernel.excess;
+		unrelated.tx_log.kernel_excess = kernel.excess.map(|c| c.commitment());
 		unrelated.tx_log.confirmed = true;
 		unrelated.tx_log.confirmation_ts = Some(Utc::now());
 		unrelated.tx_log.stored_tx = Some("shared-uuid.mwctx".to_owned());
@@ -5428,7 +5525,7 @@ mod scan_consistency_tests {
 
 		// Run the normal consistency pass on a previously misclassified
 		// output. Its old Spent status must no longer produce confirmations.
-		let commit = commit_value(3);
+		let commit = commit_value(3).commitment();
 		let mut output = test_wallet_output_info(&commit, OutputStatus::Spent, false);
 		output.output.mmr_index = None;
 		assert!(output.output.num_confirmations(10) > 0);
@@ -5440,10 +5537,32 @@ mod scan_consistency_tests {
 		assert_eq!(repaired.num_confirmations(10), 0);
 		assert!(!repaired.eligible_to_spend(10, 0));
 
+		// A legacy receipt can recover a height without changing the logged outputs.
+		let mut legacy = receive(2);
+		legacy.tx_log.output_commits.clear();
+		legacy.tx_log.tx_type = TxLogEntryType::TxReverted;
+		legacy.add_transaction(tx.clone());
+		let received = commit_value(2).commitment();
+		let mut live = test_wallet_output_info(&received, OutputStatus::Unspent, true);
+		live.output.root_key_id = legacy.tx_log.parent_key_id.clone();
+		live.output.height = 42;
+		let outputs = HashMap::from([(received, live)]);
+		assert_eq!(legacy.find_receive_height(&outputs), Some(42));
+		assert!(legacy.tx_log.output_commits.is_empty());
+
 		// A genuine self-transfer still recovers its kernel from the file.
 		let mut matching = receive(2);
 		matching.add_transaction(tx);
-		assert_eq!(matching.tx_log.kernel_excess, kernel.excess);
+		assert_eq!(matching.stored_outputs, vec![commit_value(2)]);
+		assert_eq!(matching.stored_kernel, kernel.excess);
+		assert_eq!(
+			matching.tx_log.output_commits,
+			vec![commit_value(2).commitment()]
+		);
+		assert_eq!(
+			matching.tx_log.kernel_excess,
+			kernel.excess.map(|c| c.commitment())
+		);
 	}
 
 	#[test]
@@ -5553,7 +5672,7 @@ mod scan_consistency_tests {
 	}
 
 	fn test_wallet_output_info(
-		commit: &ValidatedCommitment,
+		commit: &Commitment,
 		status: OutputStatus,
 		at_chain: bool,
 	) -> WalletOutputInfo {
@@ -5561,9 +5680,55 @@ mod scan_consistency_tests {
 		output.commit = Some(*commit);
 		output.status = status;
 		output.is_coinbase = false;
-		let mut output_info = WalletOutputInfo::new(output).unwrap();
+		let mut output_info = WalletOutputInfo::new(output, *commit);
 		output_info.at_chain = Some(at_chain);
 		output_info
+	}
+
+	#[test]
+	fn pending_sends_and_receives_stay_active_regardless_of_age_or_height() {
+		let cutoff = Utc::now() - TX_ARCHIVE_AGE;
+		let outputs = HashMap::new();
+		for tx_type in [TxLogEntryType::TxSent, TxLogEntryType::TxReceived] {
+			let (_, mut tx) =
+				test_wallet_tx(&Identifier::zero(), 1, "pending", tx_type, Vec::new());
+			tx.tx_log.creation_ts = cutoff - Duration::days(30);
+			for height in [0, 1] {
+				tx.tx_log.output_height = height;
+				assert!(!can_archive_unchanged_transaction(
+					&tx, &outputs, &cutoff, 100
+				));
+			}
+			tx.tx_log.confirmed = true;
+			assert!(can_archive_unchanged_transaction(
+				&tx, &outputs, &cutoff, 100
+			));
+		}
+	}
+
+	#[test]
+	fn archive_requires_a_height_or_timestamp_strictly_before_the_cutoff() {
+		let cutoff = Utc::now() - TX_ARCHIVE_AGE;
+		let (_, mut tx) = test_wallet_tx(
+			&Identifier::zero(),
+			1,
+			"cancelled",
+			TxLogEntryType::TxSentCancelled,
+			Vec::new(),
+		);
+		let outputs = HashMap::new();
+		let can_archive =
+			|tx: &WalletTxInfo| can_archive_unchanged_transaction(tx, &outputs, &cutoff, 100);
+		tx.tx_log.creation_ts = cutoff;
+		assert!(!can_archive(&tx));
+		tx.tx_log.creation_ts -= Duration::seconds(1);
+		assert!(can_archive(&tx));
+
+		// A known height takes precedence even when the timestamp is old.
+		tx.tx_log.output_height = 100;
+		assert!(!can_archive(&tx));
+		tx.tx_log.output_height = 99;
+		assert!(can_archive(&tx));
 	}
 
 	#[test]
@@ -5576,17 +5741,12 @@ mod scan_consistency_tests {
 			TxLogEntryType::TxSent,
 			Vec::new(),
 		);
-		let archive_reference_time = Utc::now();
-		transaction.tx_log.creation_ts = archive_reference_time
-			.checked_sub_signed(Duration::days(6))
-			.expect("six days must fit in the supported timestamp range");
-		let tx_time_to_archive = archive_reference_time
-			.checked_sub_signed(Duration::days(5))
-			.expect("five days must fit in the supported timestamp range");
-		transaction.input_commit.insert(input_commit);
+		let tx_time_to_archive = Utc::now() - TX_ARCHIVE_AGE;
+		transaction.tx_log.creation_ts = tx_time_to_archive - Duration::days(1);
+		transaction.tx_log.input_commits.push(input_commit);
 
-		assert!(transaction.output_commit.is_empty());
-		assert!(can_archive_unchanged_transaction(
+		assert!(transaction.output_ids().next().is_none());
+		assert!(!can_archive_unchanged_transaction(
 			&transaction,
 			&HashMap::new(),
 			&tx_time_to_archive,
@@ -5635,8 +5795,8 @@ mod scan_consistency_tests {
 		let reverted_commit = test_commitment(61);
 		let spent_commit = test_commitment(62);
 		for commit in [reverted_commit, spent_commit] {
-			confirmed_tx.output_commit.insert(commit);
-			unconfirmed_tx.output_commit.insert(commit);
+			confirmed_tx.tx_log.output_commits.push(commit);
+			unconfirmed_tx.tx_log.output_commits.push(commit);
 		}
 
 		// Evidence aggregation must produce the same precedence regardless of the
@@ -5695,7 +5855,7 @@ mod scan_consistency_tests {
 			TxLogEntryType::TxReceived,
 			Vec::new(),
 		);
-		tx_info.output_commit.insert(commit);
+		tx_info.tx_log.output_commits.push(commit);
 		let transactions = HashMap::from([(tx_uuid, tx_info)]);
 		let mut outputs = HashMap::from([(
 			commit,
@@ -5711,8 +5871,7 @@ mod scan_consistency_tests {
 		assert!(output.updated);
 	}
 
-	fn test_non_kernel_sent_transaction() -> (WalletTxInfo, ValidatedCommitment, ValidatedCommitment)
-	{
+	fn test_non_kernel_sent_transaction() -> (WalletTxInfo, Commitment, Commitment) {
 		let (_, mut tx_info) = test_wallet_tx(
 			&Identifier::zero(),
 			1,
@@ -5722,8 +5881,8 @@ mod scan_consistency_tests {
 		);
 		let input = test_commitment(64);
 		let change = test_commitment(65);
-		tx_info.input_commit.insert(input);
-		tx_info.output_commit.insert(change);
+		tx_info.tx_log.input_commits.push(input);
+		tx_info.tx_log.output_commits.push(change);
 		(tx_info, input, change)
 	}
 
@@ -5856,6 +6015,8 @@ mod scan_consistency_tests {
 
 	#[test]
 	fn output_creator_map_uses_account_local_log_ownership() {
+		use mwc_wallet_util::mwc_core::core::transaction::{Output, OutputFeatures};
+
 		let parent =
 			ExtKeychain::derive_key_id(2, 0, 0, 0, 0).expect("test account path should derive");
 		let target = test_commitment(21);
@@ -5876,10 +6037,39 @@ mod scan_consistency_tests {
 			vec![target],
 		);
 
-		// Simulate add_transaction: both log entries see every output in the
-		// shared stored transaction, but their owned sets remain account-local.
-		sender.output_commit.insert(target);
-		receiver.output_commit.insert(change);
+		let mut shared = Transaction::empty();
+		for commit in [target, change] {
+			shared.body.outputs.push(Output::new(
+				OutputFeatures::Plain,
+				commit.try_into().unwrap(),
+				pedersen::RangeProof::zero(),
+			));
+		}
+		sender.add_transaction(shared.clone());
+		receiver.add_transaction(shared);
+
+		// Only the change is live. It cannot establish the receipt's height
+		// or confirmation, even when both entries belong to the same account.
+		let mut live = test_wallet_output_info(&change, OutputStatus::Unspent, true);
+		live.output.root_key_id = parent.clone();
+		let outputs = HashMap::from([(change, live)]);
+		assert_eq!(receiver.find_receive_height(&outputs), None);
+		assert_eq!(
+			non_kernel_transaction_evidence(&receiver, &outputs, &HashSet::new()),
+			NonKernelTransactionEvidence::Unknown
+		);
+		assert_eq!(
+			non_kernel_transaction_evidence(&sender, &outputs, &HashSet::new()),
+			NonKernelTransactionEvidence::Confirmed
+		);
+		receiver.tx_log.confirmed = true;
+		receiver.tx_log.output_height = 1;
+		assert!(can_archive_unchanged_transaction(
+			&receiver,
+			&outputs,
+			&Utc::now(),
+			100,
+		));
 
 		let transactions =
 			HashMap::from([(sender_uuid, sender), (receiver_uuid.clone(), receiver)]);
@@ -5909,7 +6099,7 @@ mod scan_consistency_tests {
 			TxLogEntryType::TxSent,
 			Vec::new(),
 		);
-		spender.input_commit.insert(target);
+		spender.tx_log.input_commits.push(target);
 		let transactions = HashMap::from([(creator_uuid, creator), (spender_uuid, spender)]);
 		let creators = build_output_creator_map(&transactions);
 
@@ -5933,13 +6123,13 @@ mod scan_consistency_tests {
 			TxLogEntryType::TxSent,
 			Vec::new(),
 		);
-		spender.input_commit.insert(target);
+		spender.tx_log.input_commits.push(target);
 
 		let mut output = coinbase_output(Some(8));
 		output.root_key_id = parent.clone();
 		output.commit = Some(target);
 		output.status = OutputStatus::Locked;
-		let mut output = WalletOutputInfo::new(output)?;
+		let mut output = WalletOutputInfo::new(output, target);
 		output.add_tx_input_uuid(&spender_uuid);
 		let transactions = HashMap::from([(spender_uuid, spender)]);
 
@@ -5971,7 +6161,7 @@ mod scan_consistency_tests {
 		);
 		spender.tx_log.confirmed = true;
 		spender.kernel_validation = Some(false);
-		spender.input_commit.insert(target);
+		spender.tx_log.input_commits.push(target);
 		let mut transactions = HashMap::from([(spender_uuid.clone(), spender)]);
 
 		assert_eq!(
@@ -6009,8 +6199,8 @@ mod scan_consistency_tests {
 			TxLogEntryType::TxSent,
 			Vec::new(),
 		);
-		first.input_commit.insert(target);
-		second.input_commit.insert(target);
+		first.tx_log.input_commits.push(target);
+		second.tx_log.input_commits.push(target);
 		let transactions = HashMap::from([(first_uuid, first), (second_uuid, second)]);
 
 		let error = select_active_output_spender_log_id(&transactions, &parent, &target)
@@ -6040,7 +6230,7 @@ mod scan_consistency_tests {
 		let creators = build_output_creator_map(&transactions);
 
 		let chain_output = OutputResult {
-			commit: target,
+			commit: target.try_into().unwrap(),
 			key_id: recovered_key.clone(),
 			n_child: 12,
 			mmr_index: 26,
@@ -6186,15 +6376,11 @@ mod scan_consistency_tests {
 		let mut tx_log = TxLogEntry::new(Identifier::zero(), TxLogEntryType::TxSent, 1);
 		tx_log.confirmed = true;
 		tx_log.input_commits = vec![commitment];
-		let mut confirmed_spends = HashSet::new();
-		assert!(add_confirmed_tx_log_input_commits(
-			&mut confirmed_spends,
-			&tx_log
-		));
-		assert!(confirmed_spends.contains(&commitment));
+		assert!(tx_log.is_confirmed_spend());
+		let confirmed_spends: HashSet<Commitment> = tx_log.input_commits.iter().copied().collect();
 
-		let mut chain_outputs = vec![OutputResult {
-			commit: commitment,
+		let replayed = OutputResult {
+			commit: commitment.try_into().unwrap(),
 			key_id: Identifier::zero(),
 			n_child: 0,
 			mmr_index: 1,
@@ -6202,7 +6388,16 @@ mod scan_consistency_tests {
 			height: 1,
 			lock_height: 1,
 			is_coinbase: false,
-		}];
+		};
+		let unrelated = test_commitment(25);
+		let mut chain_outputs = vec![
+			OutputResult {
+				commit: unrelated.try_into().unwrap(),
+				mmr_index: 2,
+				..replayed.clone()
+			},
+			replayed,
+		];
 		let candidates = take_transaction_history_replay_candidates(
 			&mut chain_outputs,
 			&confirmed_spends,
@@ -6212,16 +6407,20 @@ mod scan_consistency_tests {
 				..Default::default()
 			},
 		);
-		assert!(chain_outputs.is_empty());
+		assert_eq!(chain_outputs.len(), 1);
+		assert_eq!(chain_outputs[0].commit.as_ref(), &unrelated);
 		assert_eq!(candidates.len(), 1);
+		assert_eq!(candidates[0].commit.as_ref(), &commitment);
 
 		tx_log.tx_type = TxLogEntryType::TxSentCancelled;
-		let mut cancelled_spends = HashSet::new();
-		assert!(!add_confirmed_tx_log_input_commits(
-			&mut cancelled_spends,
-			&tx_log
-		));
-		assert!(cancelled_spends.is_empty());
+		assert!(!tx_log.is_confirmed_spend());
+		let mut tx = WalletTxInfo::new(TxUuidPlus::new(String::new(), 1, String::new()), tx_log);
+		tx.kernel_validation = Some(true);
+		assert!(tx.confirms_spend(&commitment));
+		assert!(!tx.confirms_spend(&unrelated));
+		tx.tx_log.tx_type = TxLogEntryType::TxSent;
+		tx.kernel_validation = Some(false);
+		assert!(!tx.confirms_spend(&commitment));
 	}
 
 	type OutputPageHandler =
@@ -6814,7 +7013,7 @@ mod scan_consistency_tests {
 				let mut first = outputs[0];
 				let mut second = outputs[1];
 				if matches!(case, Case::CorruptProof) {
-					first.1.proof[31] ^= 1;
+					first.1.proof[secp::constants::SINGLE_BULLET_PROOF_SIZE - 1] ^= 1;
 					second.4 = 9;
 				}
 				if matches!(case, Case::DuplicateOutput) {

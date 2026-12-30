@@ -840,3 +840,96 @@ fn db_wallet_tx_rollback() {
 	}
 	clean_output_dir(test_dir);
 }
+
+#[test]
+fn offline_scan_confirms_cancelled_send_without_change() -> Result<(), mwc_wallet_controller::Error>
+{
+	use mwc_wallet_controller::controller::owner_single_use;
+	use mwc_wallet_libwallet::TxLogEntryType;
+
+	let test_dir = "test_output/offline_cancelled_send";
+	setup(test_dir);
+	let tx_pool = Arc::new(Mutex::new(Vec::new()));
+	let mut proxy = create_wallet_proxy(test_dir.into(), tx_pool.clone());
+	let chain = proxy.chain.clone();
+	create_wallet_and_add!(
+		client,
+		sender,
+		sender_mask,
+		test_dir,
+		"sender",
+		None,
+		&mut proxy,
+		false
+	);
+	create_wallet_and_add!(
+		receiver_client,
+		receiver,
+		receiver_mask,
+		test_dir,
+		"receiver",
+		None,
+		&mut proxy,
+		false
+	);
+	let proxy_handle = proxy.start();
+	let mask = sender_mask.as_ref();
+	test_framework::award_blocks_to_wallet(
+		&chain,
+		sender.clone(),
+		mask,
+		10,
+		false,
+		&mut tx_pool.lock(),
+	)?;
+
+	let id = owner_single_use(Some(sender.clone()), mask, None, |api, m| {
+		// Spend exactly one reward so no change output can reveal the confirmation.
+		let args = InitTxArgs {
+			amount: mwc_core::consensus::MWC_FIRST_GROUP_REWARD,
+			amount_includes_fee: Some(true),
+			minimum_confirmations: 2,
+			selection_strategy_is_use_all: false,
+			..Default::default()
+		};
+		let slate = api.init_send_tx(m, None, &args, 1)?;
+		let slate = client.send_tx_slate_direct("receiver", &slate)?;
+		api.tx_lock_outputs(m, None, &slate, None, 0)?;
+		let slate = api.finalize_tx(m, None, &slate, true, None, None)?;
+		assert_eq!(slate.tx_or_err()?.outputs().len(), 1);
+		api.post_tx(m, slate.tx_or_err()?, false)?;
+		api.cancel_tx(m, None, Some(slate.id))?;
+		let (_, _, txs) = api.retrieve_txs(m, false, None, Some(slate.id), None, None)?;
+		assert_eq!(txs[0].tx_type, TxLogEntryType::TxSentCancelled);
+		assert_eq!(txs[0].output_height, 0);
+		Ok(slate.id)
+	})?;
+
+	// Mine the queued payment at height 11 and leave the sender offline long
+	// enough for its first refresh to use the PMMR scan.
+	test_framework::award_blocks_to_wallet(
+		&chain,
+		receiver,
+		receiver_mask.as_ref(),
+		15,
+		false,
+		&mut tx_pool.lock(),
+	)?;
+	owner_single_use(Some(sender), mask, None, |api, m| {
+		let (refreshed, _, txs) = api.retrieve_txs(m, true, None, Some(id), None, None)?;
+		assert!(refreshed);
+		assert_eq!(txs.len(), 1);
+		assert_eq!(txs[0].tx_type, TxLogEntryType::TxSent);
+		assert!(txs[0].confirmed);
+		assert_eq!(txs[0].output_height, 11);
+		assert_eq!(
+			txs[0].confirmation_ts,
+			Some(chain.get_header_by_height(11).unwrap().timestamp)
+		);
+		Ok(())
+	})?;
+	proxy_handle.stop()?;
+	drop(chain);
+	clean_output_dir(test_dir);
+	Ok(())
+}

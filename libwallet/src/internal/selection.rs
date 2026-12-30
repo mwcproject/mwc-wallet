@@ -40,6 +40,9 @@ use mwc_wallet_util::mwc_util::ToHex;
 use std::collections::HashSet;
 use std::convert::TryFrom;
 
+/// A caller's restriction on stored output identifiers, applied before selection.
+pub type OutputFilter<'a> = dyn Fn(&Commitment) -> bool + 'a;
+
 /// Initialize a transaction on the sender side, returns a corresponding
 /// libwallet transaction slate with the appropriate inputs selected,
 /// and saves the private wallet identifiers of our selected outputs
@@ -60,8 +63,8 @@ pub fn build_send_tx<'a, T: ?Sized, C, K>(
 	participant_id: usize,
 	#[cfg(feature = "test-support")] use_test_nonce: bool,
 	#[cfg(feature = "test-support")] is_initiator: bool,
-	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
-	routputs: usize,                   // Number of resulting outputs. Normally it is 1
+	output_filter: Option<&OutputFilter<'_>>,
+	routputs: usize, // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	message: Option<String>,
@@ -98,7 +101,7 @@ where
 		change_outputs,
 		selection_strategy_is_use_all,
 		&parent_key_id,
-		outputs,
+		output_filter,
 		routputs,
 		exclude_change_outputs,
 		change_output_minimum_confirmations,
@@ -261,24 +264,24 @@ where
 	let found_tx = match tx_session {
 		Some(tx) => tx.get_tx_log_entry().clone(),
 		None => {
-			let batch = wallet.batch(secp, keychain_mask)?;
-			// Check if such transaction already exist. It is very possible for lock after case.
-			batch
-				.tx_log_iter()?
-				.filter(|tx_entry| {
-					if tx_entry.tx_type != TxLogEntryType::TxSent {
-						return false;
-					}
-					match tx_entry.tx_slate_id {
-						None => false,
-						Some(uuid) => uuid == slate_id,
-					}
-				})
-				.next()
+			let entries = wallet.tx_log_by_slate_id(&slate_id)?;
+			if context.participant_id == 1 && entries.len() > 1 {
+				return Err(Error::TransactionAlreadyReceived(slate_id.to_string()));
+			}
+			entries.into_iter().find(|tx| tx.tx_type == TxLogEntryType::TxSent)
 		}
 	};
 
 	let (mut t, need_new_id) = match found_tx {
+		Some(tx)
+			if tx.parent_key_id != parent_key_id
+				|| tx.confirmed
+				|| tx.tx_type != TxLogEntryType::TxSent =>
+		{
+			return Err(Error::SlateValidation(
+				"Cannot lock a send outside the account's pending transactions".to_owned(),
+			));
+		}
 		Some(tx) => (tx, false),
 		None => {
 			// Creating a new record
@@ -308,10 +311,10 @@ where
 						.to_string(),
 				));
 			}
-			t.kernel_excess = Some(e);
+			t.kernel_excess = Some(e.commitment());
 		}
 		None => {
-			t.kernel_excess = Some(slate.calc_excess(secp)?);
+			t.kernel_excess = Some(slate.calc_excess(secp)?.commitment());
 		}
 	}
 	t.kernel_lookup_min_height = Some(current_height);
@@ -327,7 +330,7 @@ where
 					t.amount_debited, amount
 				))
 			})?;
-			t.input_commits.push(*commit);
+			t.input_commits.push(commit.commitment());
 		}
 	} else {
 		// It is lock later case. No inputs does exist yet.
@@ -354,12 +357,12 @@ where
 			})?;
 		// The count is derived from the Vec length, whose allocation invariant guarantees it fits usize.
 		t.num_outputs += 1;
-		t.output_commits.push(commit);
+		t.output_commits.push(commit.commitment());
 		outputs.push(OutputData {
 			root_key_id: parent_key_id.clone(),
 			key_id: id.clone(),
 			n_child: keys::output_child_index(id)?,
-			commit: Some(commit),
+			commit: Some(commit.commitment()),
 			mmr_index: None,
 			value: change_amount,
 			status: OutputStatus::Unconfirmed,
@@ -389,6 +392,31 @@ where
 			let mut batch = wallet.batch(secp, keychain_mask)?;
 
 			if need_new_id {
+				// The payer context already reserves the UUID. No log entry
+				// may predate the first lock of an invoice payment.
+				if context.participant_id == 1 {
+					if !batch.tx_log_by_slate_id(&slate_id)?.is_empty() {
+						return Err(Error::TransactionAlreadyReceived(slate_id.to_string()));
+					}
+				} else if batch.is_slate_id_used(&slate_id)? {
+					let history = batch.tx_log_by_slate_id(&slate_id)?;
+					// Late locking can be completing its own authenticated sender
+					// context before the first log entry. Swap retries must match
+					// the cancelled lock in both account and kernel.
+					let continuation = if history.is_empty() {
+						context_update_participant == Some(0)
+					} else {
+						context_update_participant.is_none()
+							&& history.iter().all(|tx| {
+								tx.tx_type == TxLogEntryType::TxSentCancelled
+									&& tx.parent_key_id == parent_key_id
+									&& tx.kernel_excess == t.kernel_excess
+							})
+					};
+					if !continuation {
+						return Err(Error::TransactionAlreadyReceived(slate_id.to_string()));
+					}
+				}
 				let log_id = batch.next_tx_log_id(&parent_key_id)?;
 				t.id = log_id;
 			}
@@ -460,6 +488,9 @@ where
 	// Supported two-party flows reserve participant 0 for the initiator and 1
 	// for the receiver.
 	let is_initiator = participant_id == 0;
+	if is_initiator && wallet.is_slate_id_used(&slate.id)? {
+		return Err(Error::TransactionAlreadyReceived(slate.id.to_string()));
+	}
 
 	// Keeping keys with amounts because context want that ( <id>, <amount> )
 	let mut key_vec_amounts = Vec::new();
@@ -634,7 +665,7 @@ where
 	let mut output_commits = Vec::with_capacity(key_vec_amounts.len());
 	for kva in &key_vec_amounts {
 		let commit = wallet.calc_commit(secp, keychain_mask, kva.1, &kva.0)?;
-		output_commits.push(commit);
+		output_commits.push(commit.commitment());
 	}
 
 	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxReceived, 0);
@@ -651,7 +682,7 @@ where
 		let offset_skey = offset.secret_key(secp)?;
 		let offset_pubkey = PublicKey::from_secret_key(secp, &offset_skey)?;
 		let offset_commit = Commitment::from_pubkey(secp, &offset_pubkey)?;
-		t.kernel_offset = Some(ValidatedCommitment::new(secp, offset_commit)?);
+		t.kernel_offset = Some(offset_commit);
 	}
 
 	if t.ttl_cutoff_height == Some(0) {
@@ -660,7 +691,7 @@ where
 
 	// when invoicing, this will be invalid
 	if let Ok(e) = slate.calc_excess(secp) {
-		t.kernel_excess = Some(e)
+		t.kernel_excess = Some(e.commitment())
 	}
 	t.kernel_lookup_min_height = Some(current_height);
 
@@ -693,6 +724,9 @@ where
 		}
 		None => {
 			let mut batch = wallet.batch(secp, keychain_mask)?;
+			if batch.is_slate_id_used(&slate_id)? {
+				return Err(Error::TransactionAlreadyReceived(slate_id.to_string()));
+			}
 			let log_id = batch.next_tx_log_id(&parent_key_id)?;
 			t.id = log_id;
 
@@ -759,8 +793,8 @@ pub fn select_send_tx<'a, T: ?Sized, C, K, B>(
 	change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
-	routputs: usize,                   // Number of resulting outputs. Normally it is 1
+	output_filter: Option<&OutputFilter<'_>>,
+	routputs: usize, // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	include_inputs_in_sum: bool, // Legacy workflow value is true
@@ -791,7 +825,7 @@ where
 		change_outputs,
 		selection_strategy_is_use_all,
 		&parent_key_id,
-		outputs,  // outputs to include into the transaction
+		output_filter,
 		routputs, // Number of resulting outputs. Normally it is 1
 		exclude_change_outputs,
 		change_output_minimum_confirmations,
@@ -812,8 +846,8 @@ where
 	Ok((parts, coins, change_amounts_derivations, fee))
 }
 
-// return:  (optimal_outputs_num, min_outputs_num)
-fn calculate_optimal_min_optputs(
+/// Preferred input count and any minimum imposed by a fixed fee.
+fn input_count_targets(
 	context_id: u32,
 	fixed_fee: &Option<u64>,
 	outputs_num: usize,
@@ -852,8 +886,8 @@ pub fn select_coins_and_fee<'a, T: ?Sized, C, K>(
 	change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
-	routputs: usize,                   // Number of resulting outputs. Normally it is 1
+	output_filter: Option<&OutputFilter<'_>>,
+	routputs: usize, // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 ) -> Result<
@@ -872,176 +906,101 @@ where
 {
 	let context_id = wallet.get_context_id();
 	validate_max_outputs(max_outputs)?;
-	if routputs > max_outputs {
-		return Err(Error::TooLargeSlate(max_outputs));
-	}
-	#[allow(
-		clippy::arithmetic_side_effects,
-		reason = "routputs was validated not to exceed max_outputs"
-	)]
-	let max_inputs = max_outputs - routputs;
-
-	// First attempt to spend without change
-	let (optimal_outputs_num, min_outputs_num) =
-		calculate_optimal_min_optputs(context_id, &fixed_fee, routputs)?;
-
-	// select some spendable coins from the wallet
-	let mut coins = select_coins(
-		wallet,
-		amount,
-		current_height,
-		minimum_confirmations,
-		max_inputs, // Exclude number of recipient outputs.
-		selection_strategy_is_use_all,
-		parent_key_id,
-		outputs, // outputs to include into the transaction
-		exclude_change_outputs,
-		change_output_minimum_confirmations,
-		optimal_outputs_num,
-		min_outputs_num,
-	)?;
-
-	if coins
-		.len()
-		.checked_add(routputs)
-		.ok_or_else(|| {
-			Error::DataOverflow(format!(
-				"selection::select_coins_and_fee, selected output count overflow, coins_len={} recipient_outputs={}",
-				coins.len(), routputs
-			))
-		})?
-		> max_outputs
-	{
-		return Err(Error::TooLargeSlate(max_outputs))?;
-	}
-
-	// First attempt to spend without change
 	if routputs == 0 {
 		return Err(Error::GenericError(
 			"At least one recipient output is required".to_string(),
 		));
 	}
+	if routputs >= max_outputs {
+		return Err(Error::TooLargeSlate(max_outputs));
+	}
 
-	let mut fee = calc_fees(context_id, coins.len(), routputs, min_fee, &fixed_fee)?;
-	let mut total = sum_output_values(&coins)?;
-	let mut amount_with_fee = match amount_includes_fee {
-		true => amount,
-		false => amount.checked_add(fee).ok_or_else(|| {
+	// Fee retries change the target amount and input limit. Eligibility stays
+	// the same for this calculation, so read the wallet once.
+	let eligible = eligible_outputs(
+		wallet,
+		current_height,
+		minimum_confirmations,
+		parent_key_id,
+		output_filter,
+		exclude_change_outputs,
+		change_output_minimum_confirmations,
+	)?;
+	let required_amount = |fee: u64| {
+		if amount_includes_fee {
+			return Ok(amount);
+		}
+		amount.checked_add(fee).ok_or_else(|| {
 			Error::DataOverflow(format!(
 				"selection::select_coins_and_fee, amount plus fee overflow, amount={} fee={}",
 				amount, fee
 			))
-		})?,
+		})
 	};
 
-	// If change required...
-	if total != amount_with_fee {
-		// reseting to trigger first retry cycle
-		total = 0;
-
-		let num_outputs = change_outputs
-			.checked_add(routputs)
-			.ok_or_else(|| {
-				Error::DataOverflow(format!(
-					"selection::select_coins_and_fee, transaction output count overflow, change_outputs={} recipient_outputs={}",
-					change_outputs, routputs
-				))
-			})?;
-		if num_outputs >= max_outputs {
-			return Err(Error::TooLargeSlate(max_outputs));
-		}
+	// Try an exact payment first. A change output reduces the available input
+	// slots and changes the fee, but the sorted spendable set stays the same.
+	let mut target = amount;
+	let mut output_count = routputs;
+	let mut with_change = false;
+	let (coins, total, fee) = loop {
 		#[allow(
 			clippy::arithmetic_side_effects,
-			reason = "num_outputs was validated not to exceed max_outputs"
+			reason = "both the recipient and change counts are checked against max_outputs"
 		)]
-		let max_inputs = max_outputs - num_outputs;
-
-		// Recalculate the first change-selection target. Enforce the fixed fee
-		// after selecting inputs that can support the additional change outputs.
-		amount_with_fee = match amount_includes_fee {
-			true => amount,
-			false => {
-				let recalculated_fee =
-					calc_fees(context_id, coins.len(), num_outputs, min_fee, &None)?;
-				amount.checked_add(recalculated_fee).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"selection::select_coins_and_fee, amount plus fee overflow, amount={} fee={}",
-						amount, recalculated_fee
-					))
-				})?
+		let max_inputs = max_outputs - output_count;
+		let (preferred, minimum) = input_count_targets(context_id, &fixed_fee, output_count)?;
+		let (coins, total) = select_from_eligible(
+			&eligible,
+			target,
+			max_inputs,
+			selection_strategy_is_use_all,
+			preferred,
+			minimum,
+		)?;
+		let fee = calc_fees(context_id, coins.len(), output_count, min_fee, &fixed_fee)?;
+		let needed = required_amount(fee)?;
+		if total < needed {
+			// An unfunded search returns all eligible outputs. Check their value
+			// before reporting an oversized slate, even for a very large wallet.
+			if coins.len() == eligible.len() {
+				return Err(Error::NotEnoughFunds {
+					available: total,
+					available_disp: amount_to_hr_string(total, true),
+					needed,
+					needed_disp: amount_to_hr_string(needed, true),
+				});
 			}
-		};
-
-		let (optimal_outputs_num, min_outputs_num) =
-			calculate_optimal_min_optputs(context_id, &fixed_fee, num_outputs)?;
-
-		// Here check if we have enough outputs for the amount including fee otherwise
-		// look for other outputs and check again
-		while total < amount_with_fee {
-			// End the loop if we have selected all the outputs and still not enough funds
-
-			let coins_len = coins.len();
-
-			// select some spendable coins from the wallet
-			coins = select_coins(
-				wallet,
-				amount_with_fee,
-				current_height,
-				minimum_confirmations,
-				max_inputs,
-				selection_strategy_is_use_all,
-				parent_key_id,
-				outputs,
-				exclude_change_outputs,
-				change_output_minimum_confirmations,
-				optimal_outputs_num,
-				min_outputs_num,
-			)?;
-
-			if coins
-				.len()
-				.checked_add(num_outputs)
-				.ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"selection::select_coins_and_fee, selected output count overflow, coins_len={} transaction_outputs={}",
-						coins.len(), num_outputs
-					))
-				})?
-				> max_outputs
-			{
-				return Err(Error::TooLargeSlate(max_outputs))?;
-			}
-
-			fee = calc_fees(context_id, coins.len(), num_outputs, min_fee, &fixed_fee)?;
-
-			total = sum_output_values(&coins)?;
-			let prev_amount_with_fee = amount_with_fee;
-			amount_with_fee = match amount_includes_fee {
-				true => amount,
-				false => amount.checked_add(fee).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"selection::select_coins_and_fee, amount plus fee overflow, amount={} fee={}",
-						amount, fee
-					))
-				})?,
-			};
-
-			// Checking if new solution is better (has more outputs)
-			// Don't checking outputs limit because light overcounting is fine
-			if coins.len() <= coins_len && prev_amount_with_fee >= amount_with_fee {
-				break;
+			// If adding another input would leave no room for change, try to
+			// cover the fee exactly. The selected total already covers target,
+			// so each retry here strictly increases it.
+			if with_change || coins.len() >= max_inputs.saturating_sub(change_outputs) {
+				target = needed;
+				continue;
 			}
 		}
-
-		if total < amount_with_fee {
-			return Err(Error::NotEnoughFunds {
-				available: total as u64,
-				available_disp: amount_to_hr_string(total, true),
-				needed: amount_with_fee as u64,
-				needed_disp: amount_to_hr_string(amount_with_fee as u64, true),
-			})?;
+		if coins.len() > max_inputs {
+			return Err(Error::TooLargeSlate(max_outputs));
 		}
-	}
+		if total == needed || with_change {
+			break (coins, total, fee);
+		}
+
+		output_count = routputs.checked_add(change_outputs).ok_or_else(|| {
+			Error::DataOverflow(format!(
+				"selection::select_coins_and_fee, transaction output count overflow, change_outputs={} recipient_outputs={}",
+				change_outputs, routputs
+			))
+		})?;
+		if output_count >= max_outputs {
+			return Err(Error::TooLargeSlate(max_outputs));
+		}
+		// Estimate change with the original input count. Enforce a fixed fee
+		// once the inputs for the new output count have been selected.
+		let change_fee = calc_fees(context_id, coins.len(), output_count, min_fee, &None)?;
+		target = required_amount(change_fee)?;
+		with_change = true;
+	};
 	// If original amount includes fee, the new amount should
 	// be reduced, to accommodate the fee.
 	let new_amount = match amount_includes_fee {
@@ -1053,7 +1012,8 @@ where
 		})?,
 		false => amount,
 	};
-	Ok((coins, total, new_amount, fee))
+	validate_selected_inputs(coins)?;
+	Ok((coins.to_vec(), total, new_amount, fee))
 }
 
 /// Number of change outputs actually built, including the small-change policy.
@@ -1240,17 +1200,17 @@ fn bounded_optimal_outputs_num(optimal_outputs_num: usize, max_outputs: usize) -
 
 fn output_is_eligible_for_selection(
 	out: &OutputData,
-	outputs: &Option<HashSet<ValidatedCommitment>>,
-	change_outputs: &HashSet<ValidatedCommitment>,
+	output_filter: Option<&OutputFilter<'_>>,
+	change_outputs: &HashSet<Commitment>,
 	current_height: u64,
 	minimum_confirmations: u64,
 	change_output_minimum_confirmations: u64,
 ) -> bool {
-	if let Some(outputs) = outputs {
+	if let Some(output_filter) = output_filter {
 		// Explicit selection only narrows the eligible set; it must not bypass
 		// spendability, maturity, confirmation, or reservation checks.
 		let selected = match out.commit.as_ref() {
-			Some(commit) => outputs.contains(commit),
+			Some(commit) => output_filter(commit),
 			None => false,
 		};
 		if !selected {
@@ -1258,10 +1218,7 @@ fn output_is_eligible_for_selection(
 		}
 	}
 
-	// Change outputs normally use a lower confirmation threshold than regular
-	// outputs. If an output is misclassified as regular (for example, because
-	// its optional cached commitment is absent), the usual effect is delayed
-	// selection rather than a critical loss-of-funds condition.
+	// Legacy outputs without a stored commitment use the regular threshold.
 	let is_change = out
 		.commit
 		.as_ref()
@@ -1289,7 +1246,7 @@ pub fn select_coins<'a, T: ?Sized, C, K>(
 	max_outputs: usize,
 	select_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<HashSet<ValidatedCommitment>>, // outputs to include into the transaction
+	output_filter: Option<&OutputFilter<'_>>,
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	optimal_outputs_num: usize,
@@ -1302,197 +1259,153 @@ where
 	K: Keychain + 'a,
 {
 	validate_max_outputs(max_outputs)?;
-	let mut change_outputs: HashSet<ValidatedCommitment> = HashSet::new();
-	if exclude_change_outputs {
-		// A zero general confirmation threshold explicitly permits every otherwise-spendable
-		// output to be used without confirmations, including unconfirmed change. The separate
-		// change threshold is intended for the usual policy where confirmed change requires
-		// fewer confirmations than other outputs, so only confirmed sent transactions are
-		// classified as change here.
+	let eligible = eligible_outputs(
+		wallet,
+		current_height,
+		minimum_confirmations,
+		parent_key_id,
+		output_filter,
+		exclude_change_outputs,
+		change_output_minimum_confirmations,
+	)?;
+	let (selected, _) = select_from_eligible(
+		&eligible,
+		amount,
+		max_outputs,
+		select_all,
+		optimal_outputs_num,
+		min_outputs_num,
+	)?;
+	validate_selected_inputs(selected)?;
+	Ok(selected.to_vec())
+}
+
+fn eligible_outputs<'a, T: ?Sized, C, K>(
+	wallet: &T,
+	current_height: u64,
+	minimum_confirmations: u64,
+	parent_key_id: &Identifier,
+	output_filter: Option<&OutputFilter<'_>>,
+	exclude_change_outputs: bool,
+	change_output_minimum_confirmations: u64,
+) -> Result<Vec<OutputData>, Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	let mut eligible: Vec<OutputData> = wallet
+		.iter()?
+		.filter(|out| out.root_key_id == *parent_key_id)
+		.collect();
+
+	// A change lookup can only affect outputs that meet exactly one threshold.
+	// Read the active log when needed, including when change requires *more*
+	// confirmations than a regular output.
+	let mut change_outputs: HashSet<Commitment> = HashSet::new();
+	if exclude_change_outputs
+		&& minimum_confirmations != change_output_minimum_confirmations
+		&& eligible.iter().any(|out| {
+			let confirmations = out.num_confirmations(current_height);
+			out.commit.is_some()
+				&& (confirmations >= minimum_confirmations)
+					!= (confirmations >= change_output_minimum_confirmations)
+		}) {
+		// Spending unconfirmed/mempool outputs is not supported. Owner::init_send_tx
+		// and Owner::process_invoice_tx (api/src/owner.rs) require
+		// minimum_confirmations >= 1. Pending sends are intentionally excluded
+		// here so their change uses that regular threshold and stays ineligible,
+		// even when change_output_minimum_confirmations is zero. A direct helper
+		// call with minimum_confirmations == 0 bypasses this API invariant.
 		for tx in wallet.tx_log_iter()? {
-			if tx.tx_type == TxLogEntryType::TxSent && tx.confirmed {
+			if tx.confirmed && tx.tx_type == TxLogEntryType::TxSent {
 				change_outputs.extend(tx.output_commits);
 			}
 		}
 	}
-	debug!(
-		"exclude_change_outputs = {}, change_output_minimum_confirmations = {}",
-		exclude_change_outputs, change_output_minimum_confirmations
-	);
-	// first find all eligible outputs based on number of confirmations
-	let mut eligible = wallet
-		.iter()?
-		.filter(|out| {
-			if out.root_key_id != *parent_key_id {
-				return false;
-			}
-			output_is_eligible_for_selection(
-				out,
-				outputs,
-				&change_outputs,
-				current_height,
-				minimum_confirmations,
-				change_output_minimum_confirmations,
-			)
-		})
-		.collect::<Vec<OutputData>>();
+	eligible.retain(|out| {
+		output_is_eligible_for_selection(
+			out,
+			output_filter,
+			&change_outputs,
+			current_height,
+			minimum_confirmations,
+			change_output_minimum_confirmations,
+		)
+	});
 
-	// sort eligible outputs by increasing value
 	eligible.sort_by_key(|out| out.value);
+	Ok(eligible)
+}
 
-	let total_eligible = eligible.len();
-
-	let mut optimal_outputs_num = bounded_optimal_outputs_num(optimal_outputs_num, max_outputs);
-
-	let mut min_outputs_num = min_outputs_num.unwrap_or(0);
-	if select_all {
-		optimal_outputs_num = max_outputs;
-		min_outputs_num = std::cmp::min(total_eligible, max_outputs);
-	}
-
-	// Implemention of real sliding window algo, 1 pass, no overhead for max_outputs 500 outputs.
-	let mut i1 = 0;
-	let mut amount_sum: u64 = 0;
-
-	while i1 < total_eligible {
-		let output = eligible.get(i1).ok_or_else(|| {
-			Error::GenericError("Selected output index exceeds eligible outputs".to_owned())
-		})?;
-		amount_sum = amount_sum.checked_add(output.value).ok_or_else(|| {
-			Error::DataOverflow(format!(
-				"selection::select_coins, selected output value overflow, amount_sum={} output_value={}",
-				amount_sum, output.value
-			))
-		})?;
-		// i1 < total_eligible and total_eligible is a Vec length, so i1 + 1 fits usize.
-		#[allow(
-			clippy::arithmetic_side_effects,
-			reason = "i1 is strictly below the Vec length, so adding one cannot overflow"
-		)]
-		{
-			i1 += 1;
-		}
-		if amount_sum >= amount && i1 >= min_outputs_num {
-			break;
-		}
-	}
-
-	let mut best_idx0 = 0;
-	let mut best_len = i1;
-	let mut best_amount: u64 = amount_sum;
-
-	for i0 in 0..total_eligible {
-		if amount_sum >= amount {
-			// solution is found. checking if it is a best
-			debug_assert!(i0 < i1);
-			// The sliding-window invariant advances i1 no slower than the for-loop's i0.
-			#[allow(
-				clippy::arithmetic_side_effects,
-				reason = "the sliding-window invariant guarantees i1 >= i0"
-			)]
-			let outputs_num = i1 - i0;
-			if outputs_num >= min_outputs_num {
-				let choose_new_solution = if best_len > max_outputs {
-					outputs_num < best_len
-				} else {
-					match (
-						outputs_num >= optimal_outputs_num,
-						best_len >= optimal_outputs_num,
-					) {
-						// Preserve the existing preference for reaching the target,
-						// even when the below-target count is numerically closer.
-						(true, false) => true,
-						(false, true) => false,
-						_ => {
-							outputs_num.abs_diff(optimal_outputs_num)
-								< best_len.abs_diff(optimal_outputs_num)
-						}
-					}
-				};
-
-				if choose_new_solution {
-					best_idx0 = i0;
-					best_len = outputs_num;
-					best_amount = amount_sum;
-
-					if outputs_num == optimal_outputs_num {
-						break; // it is possible best solution
-					}
-				}
-			}
-
-			let first_output = eligible.get(i0).ok_or_else(|| {
-				Error::GenericError("Selected output index exceeds eligible outputs".to_owned())
-			})?;
-			amount_sum = amount_sum.checked_sub(first_output.value).ok_or_else(|| {
+/// Find the first window closest to the preferred input count. If the wallet
+/// cannot fund the target, return all eligible outputs and their total.
+fn select_from_eligible(
+	eligible: &[OutputData],
+	amount: u64,
+	max_inputs: usize,
+	select_all: bool,
+	preferred: usize,
+	minimum: Option<usize>,
+) -> Result<(&[OutputData], u64), Error> {
+	let (preferred, minimum) = if select_all {
+		(max_inputs, eligible.len().min(max_inputs))
+	} else {
+		(
+			bounded_optimal_outputs_num(preferred, max_inputs),
+			minimum.unwrap_or(1),
+		)
+	};
+	let minimum = minimum.max(1);
+	let mut best: Option<(&[OutputData], u64)> = None;
+	let mut end = 0;
+	let mut total = 0u64;
+	// Both ends advance monotonically. Moving the start forward replaces
+	// smaller outputs with larger ones, so the required count never grows.
+	#[allow(
+		clippy::arithmetic_side_effects,
+		reason = "start <= end <= eligible.len(), and end advances only for an existing output"
+	)]
+	for (start, first) in eligible.iter().enumerate() {
+		while total < amount || end - start < minimum {
+			let Some(next) = eligible.get(end) else {
+				return Ok(best.unwrap_or((eligible, total)));
+			};
+			total = total.checked_add(next.value).ok_or_else(|| {
 				Error::DataOverflow(format!(
-					"selection::select_coins, selected output value underflow, amount_sum={} output_value={}",
-					amount_sum, first_output.value
+					"selection::select_coins, selected output value overflow, amount_sum={} output_value={}",
+					total, next.value
 				))
 			})?;
-
-			// The sliding-window invariant guarantees i1 >= i0.
-			#[allow(
-				clippy::arithmetic_side_effects,
-				reason = "the sliding-window invariant guarantees i1 >= i0"
-			)]
-			while i1 < total_eligible {
-				// Re-evaluate the window after every i1 advance.
-				#[allow(
-					clippy::arithmetic_side_effects,
-					reason = "the sliding-window invariant guarantees i1 >= i0"
-				)]
-				let selected_len = i1 - i0;
-				if amount_sum >= amount && selected_len >= min_outputs_num {
-					break;
-				}
-				let output = eligible.get(i1).ok_or_else(|| {
-					Error::GenericError("Selected output index exceeds eligible outputs".to_owned())
-				})?;
-				amount_sum = amount_sum.checked_add(output.value).ok_or_else(|| {
-					Error::DataOverflow(format!(
-						"selection::select_coins, selected output value overflow, amount_sum={} output_value={}",
-						amount_sum, output.value
-					))
-				})?;
-				// i1 < total_eligible, so i1 + 1 fits usize.
-				#[allow(
-					clippy::arithmetic_side_effects,
-					reason = "i1 is strictly below the Vec length, so adding one cannot overflow"
-				)]
-				{
-					i1 += 1;
-				}
-			}
-		} else {
-			if amount_sum > best_amount {
-				best_idx0 = i0;
-				// The sliding-window invariant guarantees i1 >= i0.
-				#[allow(
-					clippy::arithmetic_side_effects,
-					reason = "the sliding-window invariant guarantees i1 >= i0"
-				)]
-				{
-					best_len = i1 - i0;
-				}
-				best_amount = amount_sum;
-			}
-			if i1 >= total_eligible {
+			end += 1;
+		}
+		let window = eligible
+			.get(start..end)
+			.ok_or_else(|| Error::GenericError("Selected output range is invalid".to_owned()))?;
+		if best.is_none_or(|(previous, _)| window.len() < previous.len()) {
+			best = Some((window, total));
+			if window.len() <= preferred {
 				break;
 			}
 		}
+		total = total.checked_sub(first.value).ok_or_else(|| {
+			Error::DataOverflow(format!(
+				"selection::select_coins, selected output value underflow, amount_sum={} output_value={}",
+				total, first.value
+			))
+		})?;
 	}
+	Ok(best.unwrap_or((eligible, total)))
+}
 
-	// best_idx0 and best_len describe a window within eligible, so the sum is at most eligible.len().
-	#[allow(
-		clippy::arithmetic_side_effects,
-		reason = "the selected window is maintained within the eligible Vec"
-	)]
-	let best_end = best_idx0 + best_len;
-	Ok(eligible
-		.get(best_idx0..best_end)
-		.ok_or_else(|| Error::GenericError("Selected output range is invalid".to_owned()))?
-		.to_vec())
+/// Validate the final selection once, after fee retries and before reserving inputs.
+fn validate_selected_inputs(selected: &[OutputData]) -> Result<(), Error> {
+	for out in selected {
+		if let Some(commit) = out.commit {
+			ValidatedCommitment::try_from(commit)?;
+		}
+	}
+	Ok(())
 }
 
 /// Validate feature-bearing inputs owned by this wallet against its canonical
@@ -1709,8 +1622,7 @@ where
 				Some(session) => session.get_transaction().as_ref(),
 				None => {
 					if saved_tx.is_none() {
-						saved_tx = match wallet.get_stored_tx_by_uuid(&slate.id.to_string(), false)
-						{
+						saved_tx = match wallet.get_stored_tx_by_uuid(&slate.id.to_string()) {
 							Ok(tx) => Some(tx),
 							Err(Error::TransactionNotFound(_)) => None,
 							Err(e) => return Err(e),
@@ -1783,7 +1695,7 @@ mod tests {
 			root_key_id: Identifier::zero(),
 			key_id: Identifier::zero(),
 			n_child: 0,
-			commit: Some(commit),
+			commit: Some(commit.commitment()),
 			mmr_index: None,
 			value: 1,
 			status: OutputStatus::Unspent,
@@ -1792,14 +1704,14 @@ mod tests {
 			is_coinbase: false,
 			tx_log_entry: None,
 		};
-		let selected_outputs = Some([commit].into_iter().collect());
-		let change_outputs = [commit].into_iter().collect();
+		let selected = |id: &Commitment| commit.as_ref() == id;
+		let change_outputs = [commit.commitment()].into_iter().collect();
 
 		// At height 10 this output has three confirmations. It meets the normal
 		// threshold of two, but not the configured change threshold of four.
 		assert!(!output_is_eligible_for_selection(
 			&output,
-			&selected_outputs,
+			Some(&selected),
 			&change_outputs,
 			10,
 			2,
@@ -1807,7 +1719,7 @@ mod tests {
 		));
 		assert!(output_is_eligible_for_selection(
 			&output,
-			&selected_outputs,
+			Some(&selected),
 			&change_outputs,
 			10,
 			4,

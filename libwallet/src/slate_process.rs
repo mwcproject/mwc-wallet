@@ -26,7 +26,7 @@
 //! backend instances.
 
 use crate::Error;
-use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
+use mwc_wallet_util::mwc_crates::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_crates::uuid::Uuid;
 use mwc_wallet_util::Mutex;
 use std::collections::HashMap;
@@ -69,7 +69,7 @@ impl SlateProcessTracker {
 	/// cannot create an unowned reservation.
 	pub(crate) fn reserve_inputs<'a, I>(&self, slate_id: Uuid, commits: I) -> Result<(), Error>
 	where
-		I: IntoIterator<Item = &'a ValidatedCommitment> + Clone,
+		I: IntoIterator<Item = &'a Commitment> + Clone,
 	{
 		let owner = self.active.lock().get(&slate_id).cloned().ok_or_else(|| {
 			Error::GenericError(format!(
@@ -110,6 +110,8 @@ impl Drop for SlateProcessGuard {
 mod tests {
 	use super::*;
 	use crate::types::{is_input_available, TxSession};
+	use mwc_wallet_util::mwc_core::core::ValidatedCommitment;
+	use mwc_wallet_util::mwc_crates::secp::constants::PEDERSEN_COMMITMENT_SIZE;
 	use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 	use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
 	use mwc_wallet_util::mwc_keychain::Identifier;
@@ -155,28 +157,40 @@ mod tests {
 	}
 
 	#[test]
+	fn guard_reserves_raw_commitment_bytes() {
+		let tracker = Arc::new(SlateProcessTracker::new());
+		let slate_id = Uuid::new_v4();
+		let guard = tracker.acquire(slate_id).unwrap();
+		// A reservation only needs byte equality, even for an invalid point.
+		let key = Commitment([0; PEDERSEN_COMMITMENT_SIZE]);
+		tracker.reserve_inputs(slate_id, [&key]).unwrap();
+		assert!(!is_input_available(&key));
+		drop(guard);
+		assert!(is_input_available(&key));
+	}
+
+	#[test]
 	fn guard_reservation_conflicts_with_transaction_session_until_drop() {
 		let tracker = Arc::new(SlateProcessTracker::new());
 		let slate_id = Uuid::new_v4();
 		let guard = tracker.acquire(slate_id).unwrap();
 		let secp = Secp256k1::with_caps(ContextFlag::Commit).unwrap();
-		let commit: ValidatedCommitment = secp
+		let commit = secp
 			.commit(10, SecretKey::from_slice(&secp, &[41; 32]).unwrap())
-			.unwrap()
-			.try_into()
 			.unwrap();
 		tracker.reserve_inputs(slate_id, [&commit]).unwrap();
 		assert!(!is_input_available(&commit));
 
+		let validated = ValidatedCommitment::new(&secp, commit).unwrap();
 		let mut session = TxSession::new();
 		assert!(session
-			.set_input_commits(vec![(Identifier::zero(), None, commit.clone(), 10)])
+			.set_input_commits(vec![(Identifier::zero(), None, validated, 10)])
 			.is_err());
 
 		drop(guard);
 		assert!(is_input_available(&commit));
 		session
-			.set_input_commits(vec![(Identifier::zero(), None, commit, 10)])
+			.set_input_commits(vec![(Identifier::zero(), None, validated, 10)])
 			.unwrap();
 	}
 }

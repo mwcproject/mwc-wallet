@@ -30,6 +30,10 @@ tor-ptmgr = { path = "../mwc-node/vendor/tor-ptmgr" }
 thiserror = "2"
 safer-ffi = { version = "0.1", features = ["std", "headers"] }
 
+# Keep the wallet debuggable while optimizing native proof verification during scans.
+[profile.dev.package.mwc_secp256k1zkp]
+opt-level = 2
+
 # Keep wallet code debuggable while optimizing the expensive fixture operations.
 # KDF parameters, cryptographic checks, and Slatepack size limits stay unchanged.
 [profile.test.package.argon2]

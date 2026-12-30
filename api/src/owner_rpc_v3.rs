@@ -4257,14 +4257,7 @@ where
 			None,
 			show_last_four_days,
 		)
-		.map(|(b, _anchor_height, tx)| {
-			(
-				b,
-				tx.iter()
-					.map(|t| TxLogEntryAPI::from_txlogentry(t))
-					.collect(),
-			)
-		})
+		.and_then(|(updated, _, txs)| Ok((updated, TxLogEntryAPI::from_txlogentries(&txs)?)))
 	}
 
 	fn query_txs(
@@ -4283,14 +4276,7 @@ where
 			Some(query),
 			show_last_four_days,
 		)
-		.map(|(b, _anchor_height, tx)| {
-			(
-				b,
-				tx.iter()
-					.map(|t| TxLogEntryAPI::from_txlogentry(t))
-					.collect(),
-			)
-		})
+		.and_then(|(updated, _, txs)| Ok((updated, TxLogEntryAPI::from_txlogentries(&txs)?)))
 	}
 
 	fn retrieve_summary_info(

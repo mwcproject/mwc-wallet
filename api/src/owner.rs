@@ -1016,12 +1016,10 @@ where
 		owner::generate_invoice_slate(&mut **w, &mut secp, keychain_mask, amount, tx_session)
 	}
 
-	/// Processes an invoice tranaction created by another party, essentially
-	/// a `request for payment`. The incoming slate should contain a requested
-	/// amount, an output created by the invoicer convering the amount, and
-	/// part 1 of signature creation completed. This function will add inputs
-	/// equalling the amount + fees, as well as perform round 1 and 2 of signature
-	/// creation.
+	/// Pays an invoice issued by another wallet. The UUID must be unused in
+	/// this wallet and any supplied transaction session must be empty.
+	/// The payer adds inputs covering the requested amount and fee and
+	/// completes both rounds of its signature.
 	///
 	/// Callers should note that no prompting of the user will be done by this function
 	/// it is up to the caller to present the request for payment to the user

@@ -171,7 +171,7 @@ fn invoice_slatepack_size_impl(test_dir: &str) -> Result<(), mwc_wallet_controll
 			w.get_private_context(&secp, issuer_mask.as_ref(), initial.id.as_bytes(), 0)?;
 		assert!(context.aggsig_challenge.is_none());
 		assert!(matches!(
-			w.get_stored_tx_by_uuid(&initial.id.to_string(), false),
+			w.get_stored_tx_by_uuid(&initial.id.to_string()),
 			Err(Error::TransactionNotFound(_))
 		));
 		assert!(tx_pool.lock().is_empty());
@@ -241,8 +241,11 @@ fn invoice_slatepack_size_impl(test_dir: &str) -> Result<(), mwc_wallet_controll
 			w.get_private_context(&secp, issuer_mask.as_ref(), initial.id.as_bytes(), 0),
 			Err(Error::PrivateContextNotFound(_))
 		));
-		w.get_stored_tx_by_uuid(&initial.id.to_string(), false)?
-			.validate(0, Weighting::AsTransaction, &mut secp)?;
+		w.get_stored_tx_by_uuid(&initial.id.to_string())?.validate(
+			0,
+			Weighting::AsTransaction,
+			&mut secp,
+		)?;
 	}
 	proxy_handle.stop()?;
 	Ok(())

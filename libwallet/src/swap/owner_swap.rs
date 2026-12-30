@@ -1767,7 +1767,8 @@ where
 
 	let mut outs: HashMap<ValidatedCommitment, u64> = outputs
 		.into_iter()
-		.filter_map(|o| Some((o.output.commit?, o.output.value)))
+		.filter(|o| o.output.commit.is_some())
+		.map(|o| (o.commit, o.output.value))
 		.collect();
 
 	// Release the wallet mutex before acquiring any swap trade lock.
@@ -1960,8 +1961,8 @@ where
 				1,
 				false,
 				&parent_key_id,
-				&Some(outputs), // outputs to include into the transaction
-				1,              // Number of resulting outputs. Normally it is 1
+				Some(&|commit| outputs.contains(commit)),
+				1, // Number of resulting outputs. Normally it is 1
 				false,
 				0,
 			)?
@@ -3541,16 +3542,17 @@ where
 	}
 	let parent = &context.unwrap_seller()?.parent_key_id;
 	let slate = &swap.lock_slate.slate;
-	let entry = wallet.tx_log_iter()?.find(|tx| {
-		tx.parent_key_id == *parent && tx.tx_slate_id == Some(slate.id) && !tx.is_cancelled()
-	});
+	let entry = wallet
+		.tx_log_by_slate_id(&slate.id)?
+		.into_iter()
+		.find(|tx| tx.parent_key_id == *parent && !tx.is_cancelled());
 	if let Some(entry) = entry {
 		let kernel = slate
 			.tx_or_err()?
 			.kernels()
 			.first()
 			.ok_or_else(|| Error::Generic("Swap lock transaction has no kernel".into()))?;
-		if entry.kernel_excess.as_ref() != Some(kernel.validated_excess()?) {
+		if entry.kernel_excess.as_ref() != Some(kernel.validated_excess()?.as_ref()) {
 			return Err(Error::Generic(
 				"Swap lock wallet record has a different kernel".into(),
 			));
@@ -3592,12 +3594,24 @@ where
 		.ok_or_else(|| Error::Generic("Swap lock transaction has no kernel".to_string()))?
 		.validated_excess()?;
 	let seller_context = context.unwrap_seller()?;
-	if !wallet.tx_log_iter()?.any(|tx| {
-		!tx.is_cancelled()
-			&& tx.parent_key_id == seller_context.parent_key_id
-			&& tx.tx_slate_id == Some(swap.lock_slate.slate.id)
-			&& tx.kernel_excess.as_ref() == Some(kernel_excess)
-	}) {
+	// An unpublished lock may be retried after its reservation was cancelled.
+	// Every previous attempt must belong to this same account and kernel.
+	let mut locked = false;
+	for tx in crate::internal::tx::check_slate_id_reservation(&*wallet, &swap.lock_slate.slate.id)?
+	{
+		if tx.parent_key_id != seller_context.parent_key_id
+			|| tx.kernel_excess.as_ref() != Some(kernel_excess.as_ref())
+			|| !matches!(
+				tx.tx_type,
+				TxLogEntryType::TxSent | TxLogEntryType::TxSentCancelled
+			) {
+			return Err(Error::Generic(
+				"Swap lock UUID belongs to a different transaction".into(),
+			));
+		}
+		locked |= tx.tx_type == TxLogEntryType::TxSent;
+	}
+	if !locked {
 		// Transaction doesn't exist, let's create it and lock the outputs.
 		let slate_context = crate::types::Context::from_send_slate(
 			&swap.lock_slate.slate,
@@ -4068,9 +4082,22 @@ where
 		.first()
 		.ok_or_else(|| Error::Generic("Swap receive transaction has no kernel".to_string()))?
 		.validated_excess()?;
+	let history = crate::internal::tx::check_slate_id_reservation(&*wallet, &slate.id)?;
+	if !history.is_empty() {
+		if history.iter().all(|tx| {
+			tx.parent_key_id == *parent_key_id
+				&& tx.kernel_excess.as_ref() == Some(kernel_excess.as_ref())
+		}) {
+			return Ok(());
+		}
+		return Err(Error::Generic(
+			"Swap receive UUID belongs to a different transaction".into(),
+		));
+	}
+	// A scan can recover the kernel without the original slate UUID.
 	if wallet
 		.tx_log_iter()?
-		.any(|tx| tx.kernel_excess.as_ref() == Some(kernel_excess))
+		.any(|tx| tx.kernel_excess.as_ref() == Some(kernel_excess.as_ref()))
 	{
 		return Ok(());
 	}
@@ -4118,6 +4145,9 @@ where
 	let child_index = output_key_id.to_path()?.last_path_index()?;
 
 	let mut batch = wallet.batch(secp, keychain_mask)?;
+	if batch.is_slate_id_used(&slate.id)? {
+		return Err(Error::Generic("Swap receive UUID is already in use".into()));
+	}
 	let log_id = batch.next_tx_log_id(parent_key_id)?;
 	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxReceived, log_id);
 
@@ -4126,10 +4156,10 @@ where
 	t.amount_credited = slate.amount;
 	t.address = Some(tx_name);
 	t.num_outputs = 1;
-	t.output_commits = vec![output_commit];
+	t.output_commits = vec![output_commit.commitment()];
 	t.messages = None;
 	t.ttl_cutoff_height = None;
-	t.kernel_excess = Some(*kernel_excess);
+	t.kernel_excess = Some(kernel_excess.commitment());
 	t.kernel_lookup_min_height = Some(slate.height);
 	batch.save_tx_log_entry(t, parent_key_id)?;
 
@@ -4139,7 +4169,7 @@ where
 		key_id: output_key_id.clone(),
 		mmr_index: None,
 		n_child: child_index,
-		commit: Some(output_commit),
+		commit: Some(output_commit.commitment()),
 		value: slate.amount,
 		status: OutputStatus::Unconfirmed,
 		height: slate.height,

@@ -45,7 +45,7 @@ use mwc_wallet_libwallet::{OutputStatus, ReplayMitigationConfig, TxLogEntry, TxL
 #[cfg(feature = "test-support")]
 use mwc_wallet_util::mwc_core::consensus::DAY_HEIGHT;
 #[cfg(feature = "test-support")]
-use mwc_wallet_util::mwc_crates::secp::{ContextFlag, Secp256k1};
+use mwc_wallet_util::mwc_crates::secp::{pedersen::Commitment, ContextFlag, Secp256k1};
 #[cfg(feature = "test-support")]
 use std::sync::Mutex;
 #[cfg(feature = "test-support")]
@@ -86,7 +86,8 @@ fn replay_attack_scan_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 			.iter()
 			.find(|tx| {
 				tx.tx_type == TxLogEntryType::TxSent
-					&& tx.confirmed && tx.input_commits.contains(&fixture.replayed_commit)
+					&& tx.confirmed
+					&& tx.input_commits.contains(fixture.replayed_commit.as_ref())
 			})
 			.and_then(|tx| tx.tx_slate_id)
 			.ok_or_else(|| {
@@ -103,8 +104,15 @@ fn replay_attack_scan_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::
 			"the spending transaction must have account-local log entries"
 		);
 		let mut batch = w.batch(&secp, (&fixture.victim_mask).as_ref())?;
-		for tx in &transactions_to_archive {
-			batch.archive_transaction(tx)?;
+		for mut tx in transactions_to_archive {
+			if tx.tx_type == TxLogEntryType::TxSent {
+				// An unrelated invalid point in the log must not prevent matching
+				// the real spent input against a verified chain output.
+				let mut bytes = [0xff; 33];
+				bytes[0] = 8;
+				tx.input_commits.push(Commitment(bytes));
+			}
+			batch.archive_transaction(&tx)?;
 		}
 		batch.commit()?;
 	}

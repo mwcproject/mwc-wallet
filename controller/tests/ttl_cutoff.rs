@@ -19,7 +19,7 @@
 extern crate mwc_wallet_util;
 
 use mwc_wallet_impls::test_framework::{self, LocalWalletClient};
-use mwc_wallet_libwallet::{InitTxArgs, Slate, TxLogEntryType};
+use mwc_wallet_libwallet::{InitTxArgs, Slate, TxLogEntry, TxLogEntryType};
 use mwc_wallet_util::mwc_core::global;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -109,6 +109,7 @@ fn ttl_cutoff_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Err
 			let tx = txs[0].clone();
 
 			assert_eq!(tx.ttl_cutoff_height, Some(12));
+			assert_eq!(tx.tx_type, TxLogEntryType::TxSent);
 			Ok(())
 		},
 	)?;
@@ -151,6 +152,23 @@ fn ttl_cutoff_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Err
 		mask2,
 		None,
 		|sender_api, m| {
+			// Legacy entries can share a numeric ID across accounts. Only the
+			// one at its cutoff should be cancelled by this refresh at height 12.
+			let due = sender_api.create_account_path(m, "due")?;
+			let future = sender_api.create_account_path(m, "future")?;
+			let id = {
+				wallet_inst_test!(wallet2, w);
+				let mut batch = w.batch_no_mask()?;
+				let id = batch.next_tx_log_id(&due)?;
+				assert_eq!(id, batch.next_tx_log_id(&future)?);
+				for (parent, cutoff) in [(&due, 12), (&future, 13)] {
+					let mut entry = TxLogEntry::new(parent.clone(), TxLogEntryType::TxSent, id);
+					entry.ttl_cutoff_height = Some(cutoff);
+					batch.save_tx_log_entry(entry, parent)?;
+				}
+				batch.commit()?;
+				id
+			};
 			let (_, _, txs) = sender_api.retrieve_txs(m, true, None, Some(slate.id), None, None)?;
 			let tx = txs[0].clone();
 			let outputs = sender_api.retrieve_outputs(m, false, true, None)?.2;
@@ -158,6 +176,9 @@ fn ttl_cutoff_test_impl(test_dir: &str) -> Result<(), mwc_wallet_controller::Err
 
 			assert_eq!(tx.ttl_cutoff_height, Some(12));
 			assert!(tx.tx_type == TxLogEntryType::TxReceivedCancelled);
+			wallet_inst_test!(wallet2, w);
+			assert!(w.tx_log_by_id(&due, id)?.unwrap().is_cancelled());
+			assert!(w.tx_log_by_id(&future, id)?.unwrap().is_pending());
 			Ok(())
 		},
 	)?;
